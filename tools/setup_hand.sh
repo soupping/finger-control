@@ -42,7 +42,9 @@ uv venv --python 3.12 --clear "$VENV"
 uv pip install --python "$VENV/bin/python" \
     "mediapipe==0.10.35" \
     "opencv-contrib-python>=4.11,<5" \
+    "PySide6>=6.7,<7" \
     "mujoco==3.17.0" \
+    "pin>=3,<5" \
     "numpy>=2,<3" \
     "scipy>=1.14,<2" \
     "trimesh>=4.6,<5"
