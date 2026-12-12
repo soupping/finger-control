@@ -146,6 +146,20 @@ def _write_stl(path: Path, verts_m: np.ndarray, faces) -> None:
     mesh.export(str(path), file_type="stl")
 
 
+def load_mujoco_model(path):
+    """Load a generated MJCF/URDF and its relative assets via Unicode-safe I/O."""
+    import mujoco
+
+    path = Path(path)
+    xml = path.read_text(encoding="utf-8")
+    assets = {}
+    for element in ET.fromstring(xml).iter():
+        filename = element.get("file") or element.get("filename")
+        if filename and filename not in assets:
+            assets[filename] = (path.parent / filename).read_bytes()
+    return mujoco.MjModel.from_xml_string(xml, assets=assets)
+
+
 def _load_inputs():
     cfg = json.loads((_SIM_DIR / "scene_config.json").read_text())
     geom = json.loads((_SIM_DIR / cfg["geometry"]).read_text())

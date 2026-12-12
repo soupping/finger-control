@@ -19,6 +19,9 @@ artifacts/
 .vscode/c_cpp_properties.json
 .pixi/
 simulation/results/
+/hand_landmarker.task
+tools/.tools/
+simulation/hand/.venv/
 build/
 install/
 log/

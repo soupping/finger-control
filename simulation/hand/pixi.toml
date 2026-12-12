@@ -1,0 +1,30 @@
+[workspace]
+name = "finger-hand-windows"
+version = "0.1.0"
+channels = ["conda-forge"]
+platforms = ["win-64"]
+
+[dependencies]
+python = "3.12.*"
+pinocchio = "==4.1.0"
+numpy = ">=2,<3"
+scipy = ">=1.14,<2"
+trimesh = ">=4.6,<5"
+
+[pypi-dependencies]
+mediapipe = "==0.10.35"
+opencv-contrib-python = ">=4.11,<5"
+mujoco = "==3.17.0"
+
+[activation.env]
+PYTHONUTF8 = "1"
+PYTHONIOENCODING = "utf-8"
+
+[tasks]
+track = { cmd = "python hand_tracking.py --source 1", cwd = "../.." }
+teleop = { cmd = "python hand_tracking.py --source 1 --simulate", cwd = "../.." }
+build-model = { cmd = "python -m finger_sim.model", cwd = ".." }
+view = { cmd = "python -m finger_sim.run --viewer", cwd = ".." }
+demo = { cmd = "python -m finger_sim.run --headless --no-occlusion --output results/hand-preflight", cwd = ".." }
+smoke = { cmd = "python -m finger_sim.run --headless --seconds 2 --no-occlusion --schedule scenarios/stop.json --output results/windows-smoke-stop", cwd = ".." }
+check = { cmd = "python -m unittest discover -s tests -p test_scene.py -v && python ../tools/tests/test_hand_simulation.py && python ../tools/tests/test_finger_selection.py", cwd = ".." }

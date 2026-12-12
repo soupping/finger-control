@@ -50,3 +50,34 @@ ros2 topic pub --once /finger/pose/stop std_msgs/msg/Bool '{data: true}'
 ```
 
 更多说明见 [ROS 接口与仿真](ros2_ws/README.md)。`simulation/models/` 和 CAD 文件用于模型重建，`esp32_hand/` 为硬件工程文件。
+
+## MediaPipe 手指识别 → 仿真（通用 OpenCV 入口）
+
+已迁移 `finger_selection.py`、`hand_simulation.py`、`hand_tracking.py` 与对应回归测试（支持笔记本摄像头、有线手机虚拟摄像头 `/dev/videoX`、本地视频及网络流 `--source`）。
+
+### Linux 环境准备（`uv`）
+
+```bash
+chmod +x tools/setup_hand.sh && ./tools/setup_hand.sh
+# 笔记本摄像头预览：
+simulation/hand/.venv/bin/python hand_tracking.py --source 0
+# 有线连接安卓手机摄像头（如 scrcpy --video-source=camera --v4l2-sink=/dev/video2）：
+simulation/hand/.venv/bin/python hand_tracking.py --source /dev/video2 --simulate
+```
+
+### Windows 环境准备（Pixi）
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\setup_hand.ps1
+.\tools\.tools\pixi.exe run -m simulation/hand/pixi.toml track
+.\tools\.tools\pixi.exe run -m simulation/hand/pixi.toml teleop
+```
+
+**单指选择与操作**：仅伸出一根目标手指、其余四指收拢保持约 `0.25 s`，随后横向左右往返挥动 `3` 个完整来回锁定；锁定后 `R` 重选、`Q`/`Esc` 退出，丢失跟踪立即输出 `stop`。
+
+回归测试：
+
+```bash
+PYTHONPATH=. simulation/.pixi/envs/default/bin/python tools/tests/test_hand_simulation.py -v
+PYTHONPATH=. simulation/.pixi/envs/default/bin/python tools/tests/test_finger_selection.py -v
+```
