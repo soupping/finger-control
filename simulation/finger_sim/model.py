@@ -17,11 +17,6 @@
 - ``manifest.json`` : shared contract (joints, bodies, camera, markers, imus,
   tcp, reference dynamics, source hashes, assumptions).
 
-All dynamics numbers are explicitly UNIDENTIFIED numerical reference values.
-No serial port, no hardware access, no hand-written runtime FK (runtime
-kinematics is Pinocchio on the generated URDF; hand_dh.json DH rows are an
-offline CAD-analysis reference only).
-
 Run: ``python -m finger_sim.model`` (pixi task ``build-model``).
 """
 

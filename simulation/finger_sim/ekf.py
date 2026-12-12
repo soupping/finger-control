@@ -23,10 +23,6 @@ and gyro propagation is not corrected by its own innovation.  This filter
   is quasi-static,
 * applies the robust vision solve as a 4-D joint measurement with its
   converged covariance.
-
-The filter never sees MuJoCo state, qpos/qvel, or manifest ground truth.  A
-rejected innovation leaves the prediction intact and is counted in
-``diagnostics`` -- it is never silently clamped into the state.
 """
 
 from __future__ import annotations

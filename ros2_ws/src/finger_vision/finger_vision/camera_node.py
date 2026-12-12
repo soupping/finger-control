@@ -1,49 +1,26 @@
-"""Rectified camera source for the real bench.
-
-Sources: USB/V4L2, Jetson H.264 over RTSP, the SSH-forwarded Matroska tunnel,
-a video file, a custom GStreamer pipeline, or an external ROS image topic.
-
-Every source is rectified with a measured ``finger-camera-intrinsics-1``
-profile and published as one matched pair::
-
-    /finger/camera/image_rect     sensor_msgs/Image       (reliable)
-    /finger/camera/camera_info    sensor_msgs/CameraInfo  (reliable)
-
-Both messages carry the same acquisition stamp and ``camera_optical_frame``.
-The measured profile is mandatory: there is deliberately no nominal
-``f = 0.83 * width`` fallback, and a profile marked nominal/unmeasured is
-rejected. Uniform resolution changes are scaled explicitly and logged; a
-different aspect ratio is an error.
-
-Timestamps
-----------
-USB uses the V4L2 buffer timestamp when the driver supplies one, converting
-the host monotonic clock to Unix time. File replay and legacy H.264 use host
-receive time minus ``stamp_delay_s``: the H.264 stream has no capture clock
-that survives the tunnel.
-``stamp_delay_s`` is an explicit constant latency correction chosen by the
-operator, never a recovered source time. If true source stamps matter, run a
-timestamping camera driver on the source host and use ``source:=ros``
-(``input_image_topic``), or set ``camera:=false`` and let that driver publish
-the rectified pair directly.
-"""
+"""Rectified camera source publishing /finger/camera/image_rect and /finger/camera/camera_info."""
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 
 import cv2
 import numpy as np
 import rclpy
+from builtin_interfaces.msg import Time as TimeMsg
 from cv_bridge import CvBridge
 from rclpy.node import Node
 from rclpy.qos import (QoSProfile, ReliabilityPolicy, qos_profile_sensor_data)
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
 
+from finger_vision.jetson_stamped import JetsonStampReceiver
+
 PROFILE_SCHEMA = "finger-camera-intrinsics-1"
 ASPECT_TOLERANCE = 0.005  # allow integer resize rounding, not a different crop
+CAPTURE_STAMP_TOPIC = "/finger/camera/capture_stamp"
 
 
 def _as_size(value, name):
@@ -61,7 +38,8 @@ def _as_size(value, name):
 class CameraNode(Node):
     def __init__(self):
         super().__init__("finger_camera")
-        self.declare_parameter("source", "usb")  # usb|jetson|jetson-tcp|file|gst|ros
+        self.declare_parameter(
+            "source", "usb")  # usb|jetson|jetson-tcp|jetson-udp|jetson-stamped|file|gst|ros
         self.declare_parameter("device", "/dev/video0")
         self.declare_parameter("file", "")
         self.declare_parameter("gst_pipeline", "")
@@ -69,21 +47,35 @@ class CameraNode(Node):
         self.declare_parameter("frame_id", "camera_optical_frame")
         self.declare_parameter("width", 960)
         self.declare_parameter("height", 720)
-        self.declare_parameter("fps", 15.0)
+        self.declare_parameter("fps", 8.0)
         self.declare_parameter("loop", True)
         self.declare_parameter("stamp_delay_s", 0.0)
         self.declare_parameter("input_image_topic", "/camera/image_raw")
+        self.declare_parameter("preprocess", "gray_clahe")
+        self.declare_parameter("max_frame_age_s", 0.5)
+        self.declare_parameter("max_network_rtt_s", 0.020)
+        self.declare_parameter("transport_stats_period_s", 2.0)
+        self.declare_parameter("reconnect_delay_s", 0.5)
+        self.declare_parameter("request_timeout_s", 2.0)
         p = lambda name: self.get_parameter(name).value
 
         self.source = str(p("source"))
-        if self.source not in ("usb", "jetson", "jetson-tcp", "file", "gst", "ros"):
+        if self.source not in ("usb", "jetson", "jetson-tcp", "jetson-udp",
+                               "jetson-stamped", "file", "gst", "ros"):
             raise RuntimeError(f"unknown camera source {self.source!r}")
+        stamp_delay_s = float(p("stamp_delay_s"))
+        if self.source == "jetson-stamped" and stamp_delay_s != 0.0:
+            raise RuntimeError(
+                "source:=jetson-stamped maps the device capture clock per frame; "
+                f"stamp_delay_s must be 0, got {stamp_delay_s!r}")
+        self.stamp_delay_ns = int(round(stamp_delay_s * 1e9))
         self.frame_id = str(p("frame_id"))
         if self.source != "ros" and not self.frame_id:
             self.frame_id = "camera_optical_frame"
         self.file_path = str(p("file"))
         self.loop = bool(p("loop"))
-        self.stamp_delay_ns = int(round(float(p("stamp_delay_s")) * 1e9))
+        self.preprocess = str(p("preprocess"))
+        self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         self.profile_k, self.profile_d, self.profile_size, profile_path = \
             self._load_profile(str(p("intrinsics")))
         self.bridge = CvBridge()
@@ -92,12 +84,22 @@ class CameraNode(Node):
         self.info = None
         self.map1 = self.map2 = None
         self.capture = None
+        self.receiver = None
+        self.capture_stamp_pub = None
+        self._closing = threading.Event()
+        self._latest_lock = threading.Lock()
+        self._latest_frame = None
+        self._stop_reader = False
+        self._reader_thread = None
 
         output_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
         self.image_pub = self.create_publisher(
             Image, "/finger/camera/image_rect", output_qos)
         self.info_pub = self.create_publisher(
             CameraInfo, "/finger/camera/camera_info", output_qos)
+        if self.source == "jetson-stamped":
+            self.capture_stamp_pub = self.create_publisher(
+                TimeMsg, CAPTURE_STAMP_TOPIC, output_qos)
 
         if self.source == "ros":
             topic = str(p("input_image_topic"))
@@ -105,6 +107,34 @@ class CameraNode(Node):
                                      qos_profile_sensor_data)
             self.get_logger().info(
                 f"external ROS camera source: {topic}; preserving source stamps")
+        elif self.source == "jetson-stamped":
+            host, port = self._stamped_endpoint(str(p("device")))
+            fps = float(p("fps"))
+            if not np.isfinite(fps) or fps <= 0:
+                raise RuntimeError("jetson-stamped needs a positive finite fps")
+            self._period_ns = round(1e9 / fps)
+            self._next_capture_ns = 0
+            max_rtt_ns = int(round(float(p("max_network_rtt_s")) * 1e9))
+            max_frame_age_ns = int(round(float(p("max_frame_age_s")) * 1e9))
+            if max_rtt_ns <= 0 or max_frame_age_ns <= 0:
+                raise RuntimeError(
+                    "max_network_rtt_s and max_frame_age_s must be positive")
+            self.receiver = JetsonStampReceiver(
+                host, port, self._on_stamped_frame,
+                max_rtt_ns=max_rtt_ns,
+                max_frame_age_ns=max_frame_age_ns,
+                response_timeout_s=float(p("request_timeout_s")),
+                reconnect_delay_s=float(p("reconnect_delay_s")),
+                log=self._receiver_log)
+            stats_period = float(p("transport_stats_period_s"))
+            if stats_period > 0:
+                self.create_timer(stats_period, self._log_transport_stats)
+            self.get_logger().info(
+                f"jetson-stamped transport {host}:{port}: per-frame device capture "
+                f"clock mapped to host Unix time; network RTT <= "
+                f"{max_rtt_ns / 1e6:.1f} ms, max frame age "
+                f"{max_frame_age_ns / 1e6:.0f} ms")
+            self.receiver.start()
         else:
             self.capture = self._open(self.source, str(p("device")), self.file_path,
                                       str(p("gst_pipeline")), int(p("width")),
@@ -114,16 +144,31 @@ class CameraNode(Node):
                     f"camera source {self.source!r} did not open "
                     "(check device/file/pipeline and the GStreamer plugins)")
             fps = float(p("fps"))
-            self.create_timer(1.0 / (fps if fps > 0 else 15.0), self.tick)
-        if self.source in ("jetson", "jetson-tcp", "gst"):
+            if self.source != "file":
+                self._reader_thread = threading.Thread(target=self._drain_loop, daemon=True)
+                self._reader_thread.start()
+            self.create_timer(1.0 / (fps if fps > 0 else 8.0), self.tick)
+        if self.source in ("jetson", "jetson-tcp", "jetson-udp", "gst"):
             self.get_logger().warning(
                 "H.264/transport sources carry no source capture timestamp; stamps are "
                 f"host receive time minus stamp_delay_s={self.stamp_delay_ns / 1e9:.3f}. "
                 "The true source time cannot be reconstructed from legacy H.264; "
-                "use source:=ros with a timestamping driver if source time matters.")
+                "use source:=jetson-stamped or source:=ros if source time matters.")
         self.get_logger().info(
             f"camera up: {self.source}; intrinsics {profile_path} "
             f"({self.profile_size[0]}x{self.profile_size[1]})")
+
+    @staticmethod
+    def _stamped_endpoint(device):
+        host, separator, port_text = str(device).rpartition(":")
+        if not separator or not host or not port_text.isdigit():
+            raise RuntimeError(
+                f"source:=jetson-stamped needs device:=host:port, got {device!r}")
+        port = int(port_text)
+        if not 0 < port < 65536:
+            raise RuntimeError(
+                f"source:=jetson-stamped device port out of range: {device!r}")
+        return host, port
 
     @staticmethod
     def _load_profile(path):
@@ -179,6 +224,12 @@ class CameraNode(Node):
             if not pipeline:
                 raise RuntimeError("source:=gst needs gst_pipeline:=<pipeline>")
             return cv2.VideoCapture(pipeline, cv2.CAP_GSTREAMER)
+        if source == "jetson-udp":
+            port = device.rsplit(":", 1)[-1] if ":" in device else "8081"
+            url = f"udp://0.0.0.0:{port}?overrun_nonfatal=1&fifo_size=500000"
+            capture = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+            capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            return capture
         if source == "jetson":
             pipeline = pipeline or (
                 f'rtspsrc location="{device}" latency=0 ! rtph264depay ! h264parse ! '
@@ -247,25 +298,102 @@ class CameraNode(Node):
         return Time(nanoseconds=now - self.stamp_delay_ns).to_msg()
 
     def _publish(self, frame, stamp, frame_id):
-        if frame.ndim == 2:
-            frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-        elif frame.shape[2] == 4:
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+        if self.preprocess != "none":
+            if frame.ndim == 3:
+                code = (cv2.COLOR_BGRA2GRAY if frame.shape[2] == 4
+                        else cv2.COLOR_BGR2GRAY)
+                frame = cv2.cvtColor(frame, code)
+        else:
+            if frame.ndim == 2:
+                frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+            elif frame.shape[2] == 4:
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
         if (self.info is None or frame.shape[1] != self.width
                 or frame.shape[0] != self.height):
             self._configure(frame.shape[1], frame.shape[0])
         rectified = frame if self.map1 is None else cv2.remap(
             frame, self.map1, self.map2, interpolation=cv2.INTER_LINEAR)
-        image = self.bridge.cv2_to_imgmsg(rectified, encoding="bgr8")
+        if self.preprocess == "gray_clahe":
+            rectified = self._clahe.apply(rectified)
+        elif self.preprocess == "adaptive_binary":
+            rectified = cv2.adaptiveThreshold(
+                rectified, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                cv2.THRESH_BINARY, 21, 5)
+        encoding = "mono8" if self.preprocess != "none" else "bgr8"
+        image = self.bridge.cv2_to_imgmsg(rectified, encoding=encoding)
         image.header.stamp = stamp
         image.header.frame_id = frame_id
+        if self.capture_stamp_pub is not None:
+            self.capture_stamp_pub.publish(stamp)
         self.image_pub.publish(image)
         info = self.info
         info.header.stamp = stamp
         info.header.frame_id = frame_id
         self.info_pub.publish(info)
 
+    def _on_stamped_frame(self, frame, timing):
+        if self._closing.is_set():
+            return
+        # Bound detector load without buffering or restamping. Advance the
+        # deadline by the requested period, tolerating small clock jitter.
+        stamp = timing.host_ns
+        if stamp + 5_000_000 < self._next_capture_ns:
+            return
+        self._next_capture_ns = max(self._next_capture_ns + self._period_ns,
+                                    stamp + self._period_ns // 2)
+        self._publish(frame, Time(nanoseconds=stamp).to_msg(), self.frame_id)
+
+    def _receiver_log(self, level, text):
+        logger = self.get_logger()
+        if level == "warn":
+            logger.warn(text, throttle_duration_sec=5.0)
+        elif level == "info":
+            logger.info(text)
+        else:
+            logger.debug(text)
+
+    def _log_transport_stats(self):
+        stats = self.receiver.stats.snapshot()
+        if stats["frames"] == 0 and stats["drops"] == 0:
+            return
+        reasons = ",".join(
+            f"{reason}:{count}" for reason, count in sorted(stats["drop_reasons"].items()))
+        offset = stats["offset_s"]
+        offset_text = "n/a" if offset is None else f"{offset:+.6f} s"
+        self.get_logger().info(
+            f"jetson-stamped transport: frames={stats['frames']} "
+            f"drops={stats['drops']}{' (' + reasons + ')' if reasons else ''} "
+            f"rtt={stats['rtt_mean_ms']:.2f}/{stats['rtt_max_ms']:.2f} ms "
+            f"age={stats['age_mean_ms']:.1f}/{stats['age_max_ms']:.1f} ms "
+            f"offset={offset_text} "
+            f"total={stats['total_frames']}/{stats['total_drops']}")
+
+    def close(self):
+        self._closing.set()
+        if self.receiver is not None:
+            self.receiver.close()
+        if self.capture is not None:
+            self.capture.release()
+
+    def _drain_loop(self):
+        while not self._stop_reader and self.capture is not None:
+            ok, frame = self.capture.read()
+            if not ok:
+                time.sleep(0.01)
+                continue
+            stamp = self._stamp()
+            with self._latest_lock:
+                self._latest_frame = (frame, stamp)
+
     def tick(self):
+        if self._reader_thread is not None:
+            with self._latest_lock:
+                item = self._latest_frame
+                self._latest_frame = None
+            if item is None:
+                return
+            self._publish(item[0], item[1], self.frame_id)
+            return
         ok, frame = self.capture.read()
         if not ok:
             if self.loop and self.file_path:
@@ -296,7 +424,6 @@ def main(argv=None):
     try:
         rclpy.spin(node)
     finally:
-        if node.capture is not None:
-            node.capture.release()
+        node.close()
         node.destroy_node()
         rclpy.shutdown()

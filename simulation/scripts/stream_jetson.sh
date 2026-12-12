@@ -117,9 +117,9 @@ fi
 
 if [ -n "$UDP_HOST" ]; then
     [ "$CONTROL" = 1 ] || die "--udp-host 需要 --control-stream"
-    OUTPUT_CHAIN=(rtph264pay pt=96 mtu=1200 config-interval=-1 '!'
+    OUTPUT_CHAIN=(mpegtsmux '!'
                   udpsink "host=$UDP_HOST" "port=$PORT" sync=false async=false)
-    echo "stream_jetson: RTP/H.264 单播到 $UDP_HOST:$PORT"
+    echo "stream_jetson: MPEG-TS/H.264 UDP 推流到 $UDP_HOST:$PORT"
 else
     OUTPUT_CHAIN=(matroskamux streamable=true '!' tcpserversink host=127.0.0.1
                   "port=$PORT" sync=false sync-method=next-keyframe "${TCP_OPTIONS[@]}")

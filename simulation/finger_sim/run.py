@@ -1,53 +1,23 @@
-"""``python -m finger_sim.run`` -- single-finger closed-loop pulse demo.
-
-One shared ``PulseController`` drives BOTH headless evaluation and the native
-MuJoCo viewer: the plant gets signed fixed reference torques
-(``ctrl = scheduler.directions * drive_torque``) and the controller only ever
-sees ``PoseEstimator`` packets (rendered pixels + noisy IMU), never qpos,
-qvel, site poses or true extrinsics.  qpos/site/sensordata are read only by
-the evaluator for truth error reporting.
-
-Runtime kinematics: shared Pinocchio ``Kinematics`` over the URDF; MuJoCo
-qpos is evaluator-only ground truth.  hand_dh DH stays offline analysis.
-
-Optional startup calibration (``--calibrate``) runs a bounded micro-motion
-``CalibrationSession`` on the same absolute ``data.time`` clock, then the
-goal phase starts WITHOUT resetting physics; ``--seconds`` and
-``--schedule`` times are relative to the goal-phase start.
-
-Optional motor-mapping discovery (``--identify-motors``) runs FIRST (before
-any mount calibration): a ``MotorIdentificationSession`` probes each RAW
-electrical channel with short pulses and infers the joint<->channel
-permutation plus polarity from rendered pixels + gyro only.  The runner
-never feeds it plant wiring truth (``--plant-channel-joints`` /
-``--plant-direction-signs`` only shape the simulated plant).  The learned
-``MotorMapping`` is applied by replacing ``pulse_control.direction_signs``
-(once, in logical joint slots) and routing every calibration/goal drive
-vector through ``route_joint_drives`` (permutation only).  ``--motor-mapping
-PATH`` loads a persisted profile instead of identifying; with neither flag
-the identity mapping preserves the legacy behavior exactly.
-
-Virtual only.  No serial port, no pyserial, no hardware action anywhere; the
-reference dynamics (motor torque, damping, gravity compensation) are NOT
-identified worm-drive dynamics.
+"""``python -m finger_sim.run`` -- single-finger closed-loop pulse simulation demo.
 
 Examples:
-    python -m finger_sim.run --headless --output results/demo   # 20 s closed loop
-    python -m finger_sim.run --viewer                            # same loop live
+    python -m finger_sim.run --headless --output results/demo
+    python -m finger_sim.run --viewer
     python -m finger_sim.run --headless --tcp-target 0.05 0.10 0.20
-    python -m finger_sim.run --headless --interactive            # stdin target/stop/quit
+    python -m finger_sim.run --headless --interactive
     python -m finger_sim.run --headless --schedule sched.json
-    python -m finger_sim.run --headless --calibrate --reference-pose-deg 0 0 0 0 \
-        --perturb-mounts --output results/calibrated
-    python -m finger_sim.run --headless --identify-motors --identify-only \
-        --reference-pose-deg 0 0 0 0 --plant-channel-joints 2 0 3 1 \
-        --plant-direction-signs -1 1 -1 1 --output results/identify-motors
+    python -m finger_sim.run --headless --calibrate --reference-pose-deg 0 0 0 0 --perturb-mounts --output results/calibrated
+    python -m finger_sim.run --headless --identify-motors --identify-only --reference-pose-deg 0 0 0 0 --plant-channel-joints 2 0 3 1 --plant-direction-signs -1 1 -1 1 --output results/identify-motors
 
-Exit codes: 0 converged / explicitly stopped; 2 estimation failure; 3 model
-inconsistency; 4 infeasible TCP IK; 5 goal unreached (timeout or duration
-elapsed without convergence); 6 calibration failed or rejected; 7 user
-target rejected as out of range; 8 motor identification/profile failure
-(no goal phase runs).
+Exit codes:
+    0: converged / explicitly stopped
+    2: estimation failure
+    3: model inconsistency
+    4: infeasible TCP IK
+    5: goal unreached
+    6: calibration failed or rejected
+    7: user target out of range
+    8: motor identification/profile failure
 """
 
 from __future__ import annotations

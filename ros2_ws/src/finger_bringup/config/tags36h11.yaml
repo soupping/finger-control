@@ -17,7 +17,7 @@ apriltag:
     qos_profile: default
     pose_estimation_method: ""
     detector:
-      threads: 2
+      threads: 4
       decimate: 1.0
       blur: 0.0
       refine: true

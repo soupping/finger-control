@@ -13,6 +13,7 @@ import sys
 import time
 
 from apriltag_msgs.msg import AprilTagDetectionArray
+from builtin_interfaces.msg import Time
 import cv2
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 import numpy as np
@@ -29,7 +30,7 @@ from .single_joint_fusion import Calibration, HingeEKF, NS, wrap
 
 MOTORS = "/finger/motors"
 JOINTS = ["J1", "J2", "J3", "J4"]
-LAG = 250_000_000
+LAG = 15_000_000  # 15 ms EKF playout lag
 TOLERANCE = radians(2.5)
 ESTIMATE_PERIOD = .02
 COMMAND_PERIOD = .05
@@ -37,13 +38,15 @@ POSE_LEASE = .35  # seconds; coordinated setpoints must be renewed by the pose n
 MOTION_VISION_AGE = .65 * NS
 GYRO_ANCHOR_AGE = 1.25 * NS
 OPTICAL_AGE = MOTION_VISION_AGE - LAG
-MODEL_STEP = .015  # rad of dead-reckoned lead beyond the firmware deadband
-MODEL_LIMIT = 2.6
-MODEL_DEADBAND = .02  # firmware JOINT_STOP_DEADBAND_RAD
+SEGMENT_NS = 400_000_000
+SEGMENT_ANGLE = radians(10)
+COAST_S = .12  # J4 travelled ~4 degrees after release at ~33 deg/s.
 NAN = float("nan")
 
 GATE_MESSAGES = {
     "motor_state": "motor state is stale or missing",
+    "history": "no contiguous gyro samples bracket the capture timestamp",
+    "segment": "IMU segment complete; waiting for stationary observations",
     "no_estimate": "no fresh joint estimate",
     "no_tag": "no AprilTag observation",
     "tag_stale": "AprilTag observation is stale",
@@ -52,7 +55,8 @@ GATE_MESSAGES = {
     "optical_offset": "estimate is within tolerance but AprilTag is not within 5 deg of target",
     "direction": "estimate and AprilTag disagree on the direction of travel",
     "travel_margin": "no verified travel margin remains",
-    "model_limit": "motor model is saturated and cannot advance",
+    "settling": "waiting for motion to settle before confirming arrival",
+    "gyro_unanchored": "optical-only estimate has no gyro anchor; refusing to drive",
 }
 
 
@@ -72,6 +76,10 @@ class JointController(Node):
         self.pose_id = 0
         self.direct_deadline = 0.
         self.driving = False
+        self.segment = None
+        self.rest_frames = deque(maxlen=3)
+        self.capture_stamps = deque(maxlen=24)
+        self.angle_history = deque(maxlen=160)
         self.blocked = None  # (command_id, gate) of the active goal's motion block
         self.next_clock_check = 0.
         self.cal = cal
@@ -80,6 +88,7 @@ class JointController(Node):
         self.sequence = 0
         self.events = []
         self.infos, self.frames = set(), {}
+        self.parent_history = deque(maxlen=100)
         self.state = deque(maxlen=80)
         self.flags = {}
         self.parent = None
@@ -103,6 +112,7 @@ class JointController(Node):
                                      lambda msg, i=i: self.on_imu(i, msg), qos_profile_sensor_data)
         self.create_subscription(CameraInfo, "/finger/camera/camera_info", self.on_info,
                                  qos_profile_sensor_data)
+        self.create_subscription(Time, "/finger/camera/capture_stamp", self.on_capture_stamp, 5)
         self.create_subscription(AprilTagDetectionArray, "/finger/tags", self.on_tags,
                                  qos_profile_sensor_data)
         self.create_subscription(JointState, MOTORS + "/state", self.on_state, qos_profile_sensor_data)
@@ -135,9 +145,11 @@ class JointController(Node):
             return
         target = msg.position[self.joint - 1]
         if command == self.pose_id:
-            if self.pose_deadline is not None:
+            if self.pose_deadline is not None and isfinite(target):
                 self.pose_deadline = time.monotonic() + POSE_LEASE
-            return
+                return
+            if self.pose_deadline is None and isnan(target):
+                return
         # A newly armed controller can receive the pose before its arm status.
         if isfinite(target) and self.travel is not None and not self.motion_enabled():
             return
@@ -163,6 +175,7 @@ class JointController(Node):
         else:
             self.pose_deadline = time.monotonic() + POSE_LEASE if leased else None
             self.direct_deadline = time.monotonic() + 20. if not leased else 0.
+            self.release()
             self.target_rad = radians(target)
             self.blocked = None
             self.status("accepted", target)
@@ -224,6 +237,10 @@ class JointController(Node):
         now = time.time_ns()
         return max(self.processed, now - .6 * NS) < stamp <= now + .05 * NS
 
+    def current_vision(self, stamp):
+        now = time.time_ns()
+        return now - .6 * NS < stamp <= now + .05 * NS
+
     def queue(self, stamp, kind, payload):
         self.sequence += 1
         heapq.heappush(self.events, (stamp, kind, self.sequence, payload))
@@ -239,10 +256,37 @@ class JointController(Node):
         if np.isfinite(gyro).all() and np.isfinite(accel).all():
             self.queue(stamp, i, (gyro, accel))
 
+    def on_capture_stamp(self, msg):
+        self.capture_stamps.append(msg.sec * NS + msg.nanosec)
+
+    def angle_at(self, stamp):
+        """Interpolate only between actual samples from this IMU epoch."""
+        after = None
+        for t, angle in reversed(self.angle_history):
+            if t == stamp:
+                return angle
+            if t < stamp:
+                if after is None or after[0] - t > 90_000_000:
+                    return None
+                fraction = (stamp - t) / (after[0] - t)
+                return wrap(angle + fraction * wrap(after[1] - angle))
+            after = (t, angle)
+        return None
+
+    def rest_angle(self):
+        if len(self.rest_frames) < 3:
+            return None
+        (first, a), (_, b), (last, c) = self.rest_frames
+        if (last - first > MOTION_VISION_AGE or not self.ekf.settled(first)
+                or last != self.raw_vision[0]):
+            return None
+        lo, mid, hi = sorted((0., wrap(b - a), wrap(c - a)))
+        return wrap(a + mid) if hi - lo <= radians(4) else None
+
     def on_info(self, msg):
         camera = self.cal.camera
         key = stamp_ns(msg)
-        if not self.current(key):
+        if not self.current_vision(key):
             return
         if (msg.header.frame_id == camera["frame_id"] and (msg.width, msg.height) ==
                 (camera["width"], camera["height"]) and np.allclose(msg.p, camera["p"], rtol=1e-6, atol=.001)):
@@ -253,7 +297,7 @@ class JointController(Node):
         if msg.header.frame_id != self.cal.camera["frame_id"]:
             return
         key = stamp_ns(msg)
-        if not self.current(key):
+        if not self.current_vision(key):
             return
         self.frames[key] = {det.id: [(p.x, p.y) for p in reversed(det.corners)]
                             for det in sorted(msg.detections, key=lambda d: d.decision_margin)
@@ -269,7 +313,20 @@ class JointController(Node):
                 self.get_logger().warn(f"invalid tag observation: {exc}", throttle_duration_sec=2.)
                 return
             if obs is not None and all(map(isfinite, obs)) and obs[1] > 0:
-                self.queue(stamp, 5, obs)
+                if stamp > self.processed:
+                    self.queue(stamp, 5, obs)
+                else:
+                    self._observe(stamp, *obs)
+
+    def _observe(self, stamp, angle, sigma):
+        if self.raw_vision is not None and stamp <= self.raw_vision[0]:
+            return
+        self.raw_vision = (stamp, angle, sigma)
+        if self.parent_ok_at(stamp):
+            self.ekf.correct(stamp, angle, sigma, driving=self.driving)
+            if (not self.driving and self.ekf.last_frame == stamp
+                    and self.ekf.settled(stamp) and self.ekf.fresh(max(self.processed, stamp))):
+                self.rest_frames.append((stamp, angle))
 
     def tick(self):
         target = time.time_ns() - LAG
@@ -292,14 +349,17 @@ class JointController(Node):
                 heapq.heapify(self.events)
                 self.parent = None
                 self.reset_gyro()
-        self.infos = {stamp for stamp in self.infos if stamp > target}
-        self.frames = {stamp: frame for stamp, frame in self.frames.items() if stamp > target}
+        vision_cutoff = time.time_ns() - int(.6 * NS)
+        self.infos = {stamp for stamp in self.infos if stamp > vision_cutoff}
+        self.frames = {stamp: frame for stamp, frame in self.frames.items() if stamp > vision_cutoff}
         while self.events and self.events[0][0] <= target:
             stamp, kind, _, payload = heapq.heappop(self.events)
             if kind == self.joint - 1:
                 gyro, accel = payload
-                self.parent = (stamp, self.parent_quiet(accel, gyro))
-                if not self.parent[1] and self.ekf.t is not None:
+                quiet = self.parent_quiet(accel, gyro)
+                self.parent = (stamp, quiet)
+                self.parent_history.append((stamp, quiet))
+                if not quiet and self.ekf.t is not None:
                     self.reset_gyro()
                 self.parent_level = self.parent_at_zero(accel)
             elif kind == self.joint:
@@ -311,6 +371,11 @@ class JointController(Node):
                 rate = float(self.cal.axis @ gyro)
                 if not self.ekf.predict(stamp, rate):
                     continue
+                if self.ekf.angle is not None:
+                    self.angle_history.append((stamp, self.ekf.angle))
+                elif self.angle_history:
+                    self.angle_history.clear()
+                    self.rest_frames.clear()
                 if np.linalg.norm(gyro - self.cal.child_bias) >= .09:
                     self.quiet_since = None
                     continue
@@ -322,10 +387,16 @@ class JointController(Node):
                     # the parent sits at its zero orientation.
                     self.inclination = (self.cal.inclination(accel)
                                         if self.joint == 1 or self.parent_level else None)
+                    if (self.joint == 1 and self.inclination is not None
+                            and (self.ekf.angle is None
+                                 or self.ekf.last_vision is None
+                                 or stamp - self.ekf.last_vision > NS)):
+                        # The base hinge is fixed to the world, so gravity is
+                        # an absolute anchor when the tag pair is unreadable.
+                        self.ekf.correct(stamp, self.inclination, radians(3),
+                                         driving=False)
             else:
-                self.raw_vision = (stamp, *payload)
-                if self.parent_ok(stamp):
-                    self.ekf.correct(stamp, *payload)
+                self._observe(stamp, *payload)
         self.processed = target
         self.feedback = self.estimate(target)
         sample_stamp, angle, velocity, _ = self.feedback
@@ -338,17 +409,25 @@ class JointController(Node):
             self.last_diagnostic = target
 
     def reset_gyro(self):
+        was_tracking = self.ekf.t is not None
         self.ekf = HingeEKF(float(self.cal.axis @ self.cal.child_bias))
+        if was_tracking:
+            # After parent motion or a clock discontinuity, the next frame
+            # may still show the old pose.
+            self.ekf.last_motion = time.time_ns()
+        self.parent_history.clear()
+        self.angle_history.clear()
+        self.rest_frames.clear()
+        self.capture_stamps.clear()
         self.quiet_since = self.inclination = None
 
     def estimate(self, stamp):
         ekf = self.ekf
-        if (self.parent_ok(stamp) and ekf.fresh(stamp) and ekf.last_vision is not None
-                and stamp - ekf.last_vision <= GYRO_ANCHOR_AGE):
+        if self.parent_ok(stamp) and ekf.fresh(stamp) and ekf.angle is not None:
             rate = ekf.rate - ekf.bias
             # Project to the 50 Hz playout time without mutating the filter or
             # integrating past the IMU freshness bound.
-            angle = wrap(ekf.angle + rate * (stamp - ekf.cursor) / NS)
+            angle = wrap(ekf.angle + rate * (stamp - ekf.t) / NS)
             return stamp, angle, rate, "fused"
         if self.raw_vision is not None and 0 <= stamp - self.raw_vision[0] <= OPTICAL_AGE:
             # Adjacent-tag twist is independent of upstream movement. The
@@ -374,8 +453,12 @@ class JointController(Node):
             status.message = ekf.status
         else:
             status.message = "gyro prediction only"
+        aligned = (self.angle_at(raw[0]) if raw and raw[0] in self.capture_stamps else None)
         values = {
             "estimate_source": source,
+            "angle_at_capture_rad": aligned,
+            "capture_error_rad": wrap(raw[1] - aligned) if aligned is not None else None,
+            "rest_frames": len(self.rest_frames),
             "estimate_rad": angle if isfinite(angle) else None,
             "vision_stamp_ns": raw[0] if raw else None,
             "vision_rad": raw[1] if raw else None,
@@ -395,6 +478,14 @@ class JointController(Node):
     def parent_ok(self, stamp):
         return (self.joint == 1 or self.parent is not None and self.parent[1]
                 and 0 <= stamp - self.parent[0] <= .08 * NS)
+
+    def parent_ok_at(self, stamp):
+        if self.joint == 1:
+            return True
+        for p_stamp, quiet in reversed(self.parent_history):
+            if p_stamp <= stamp:
+                return quiet and 0 <= stamp - p_stamp <= .08 * NS
+        return False
 
     def parent_quiet(self, accel, gyro):
         norm = np.linalg.norm(accel)
@@ -430,6 +521,9 @@ class JointController(Node):
         if self.driving:
             self.motor.publish(Float64(data=NAN))
             self.driving = False
+            self.segment = None
+            self.ekf.last_motion = time.time_ns()
+            self.rest_frames.clear()
 
     def control(self):
         """Apply a bounded model step towards the measured error; release at arrival."""
@@ -454,69 +548,80 @@ class JointController(Node):
             self.release()
             self.note_gate("no_estimate")
             return
-        stamp, angle, _, source = self.feedback
+        stamp, angle, rate, source = self.feedback
         vision = self.raw_vision
         estimate = angle if isfinite(angle) else None
-        if not isfinite(angle) or not 0 <= now_ns - stamp <= MOTION_VISION_AGE:
-            gate = ("no_estimate", None)
-        elif vision is None:
-            gate = ("no_tag", None)
-        elif not 0 <= now_ns - vision[0] <= MOTION_VISION_AGE:
-            gate = ("tag_stale", f"last observation {(now_ns - vision[0]) / NS:.2f} s old")
-        elif (source == "fused" and
-              (self.ekf.last_vision is None or now_ns - self.ekf.last_vision > MOTION_VISION_AGE)):
-            gate = ("fused_tag_stale", None)
-        elif abs(wrap(angle - vision[1])) > radians(12):
-            gate = ("disagreement", f"{degrees(abs(wrap(angle - vision[1]))):.1f} deg apart")
-        else:
-            gate = None
-        if gate is not None:
+
+        def block(reason, detail=None):
             self.release()
-            self.note_gate(*gate, estimate=estimate)
-            return
+            self.note_gate(reason, detail, estimate=estimate)
+
+        if estimate is None or not 0 <= now_ns - stamp <= .12 * NS:
+            return block("no_estimate")
+        if source != "fused" or not isfinite(rate):
+            return block("gyro_unanchored")
+        # AprilTag is an optional absolute anchor for motion.  With a live
+        # IMU the fused estimate is enough to drive; a missing or stale tag
+        # only produces a warning, never a motion interlock.
+        if vision is None or not 0 <= now_ns - vision[0] <= MOTION_VISION_AGE:
+            self.get_logger().warn(
+                f"{self.name}: no fresh AprilTag; driving on IMU only",
+                throttle_duration_sec=2.0)
         error = self.target_rad - angle
         lo, hi = self.travel
-        tag_error = self.target_rad - vision[1]
-        if abs(error) <= self.tolerance:
-            self.release()
-            if abs(tag_error) <= radians(5):
+        if self.driving:
+            since, start, direction = self.segment
+            # Only a source-stamped frame can veto motion by comparing
+            # angles. A decode/receipt stamp is not a capture time.
+            if vision is not None and vision[0] in self.capture_stamps:
+                historical = self.angle_at(vision[0])
+                if historical is None:
+                    return block("history")
+                delta = abs(wrap(historical - vision[1]))
+                if delta > radians(12):
+                    return block("disagreement", f"{degrees(delta):.1f} deg at capture")
+            if not lo <= angle <= hi:
+                return block("travel_margin")
+            braking = max(self.tolerance, max(0., direction * rate) * COAST_S)
+            if (now_ns - since >= SEGMENT_NS or abs(wrap(angle - start)) >= SEGMENT_ANGLE
+                    or direction * error <= braking):
+                return block("segment")
+        else:
+            # Every start, reversal and arrival needs three distinct frames
+            # after the last release and gyro settling interval.
+            tag = self.rest_angle()
+            optical_tag = tag is not None
+            if tag is None:
+                tag = angle
+                self.get_logger().warn(
+                    f"{self.name}: no AprilTag at rest; using IMU angle as the arrival check",
+                    throttle_duration_sec=2.0)
+            if not self.ekf.settled(stamp):
+                return block("settling")
+            delta = abs(wrap(angle - tag))
+            if delta > radians(12):
+                return block("disagreement", f"{degrees(delta):.1f} deg at rest")
+            tag_error = self.target_rad - tag
+            if abs(error) <= self.tolerance:
+                if optical_tag and abs(tag_error) > radians(5):
+                    return block("optical_offset")
                 command_id = self.active_id()
                 target = degrees(self.target_rad)
-                self.target_rad = self.pose_deadline = None
-                self.blocked = None
+                self.target_rad = self.pose_deadline = self.blocked = None
                 self.status("reached", target, command_id=command_id, estimate=angle)
-            else:
-                self.note_gate("optical_offset",
-                               f"AprilTag {degrees(abs(tag_error)):.1f} deg from target",
-                               estimate=angle)
-            return
-        if error * tag_error < 0 and abs(tag_error) > self.tolerance:
-            self.release()
-            self.note_gate("direction",
-                           f"estimate {degrees(error):+.1f} deg, AprilTag "
-                           f"{degrees(tag_error):+.1f} deg from target",
-                           estimate=angle)
-            return
-        # Use both angles for the outward limit. No check depends on the old
-        # starting pose: a released axis may drift, and can always move inward.
-        margin = min(hi - angle, hi - vision[1]) if error > 0 else min(angle - lo, vision[1] - lo)
-        step = MODEL_STEP * max(0., min(1., margin / radians(6)))
-        if step <= 0:
-            self.release()
-            self.note_gate("travel_margin",
-                           f"estimate {degrees(error):+.1f} deg from target",
-                           estimate=angle)
-            return
-        model = self.state[-1][2][self.joint - 1]
-        lead = self.cal.forward_motor_sign * copysign(MODEL_DEADBAND + step, error)
-        target = max(-MODEL_LIMIT, min(MODEL_LIMIT, model + lead))
-        if (target - model) * lead <= 0:
-            self.release()
-            self.note_gate("model_limit", estimate=angle)
-            return
+                return
+            if error * tag_error < 0 and abs(tag_error) > self.tolerance:
+                return block("direction")
+            margin = min(hi - angle, hi - tag) if error > 0 else min(angle - lo, tag - lo)
+            if margin <= 0:
+                return block("travel_margin")
+            direction = copysign(1., error)
+            self.segment = (now_ns, angle, direction)
+            self.rest_frames.clear()
+            self.driving = True
         self.note_gate(None, estimate=angle)
-        self.driving = True
-        self.motor.publish(Float64(data=target))
+        cmd = self.cal.motor_sign * direction
+        self.motor.publish(Float64(data=cmd))
 
     def run(self):
         self.get_logger().info(

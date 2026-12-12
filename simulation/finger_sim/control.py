@@ -1,43 +1,7 @@
-"""Control utilities for the virtual finger simulation.
+"""Pulse control and Cartesian position IK utilities for the virtual finger simulation.
 
-Runtime kinematics policy (set by the main agent): all FK/Jacobian data used
-by control comes from the shared Pinocchio-backed
-``finger_sim.kinematics.Kinematics`` built from the URDF
-(``tcp_pose``, ``tcp_jacobian``, ``body_pose``; joint columns follow
-``manifest['joints']`` order, limits are ``range_rad``).  Nothing here
-implements kinematics, and MuJoCo qpos is consumed only by the evaluator as
-ground truth.
-
-Owned surface: single-finger timed-pulse closed loop mirroring the real
-firmware (``MOVE <motor> <FWD|REV> <ms>`` / ``STOP``, at most one outstanding
-motion, no queue):
-- ``Observation``: one perception/IMU estimate packet -- the ONLY feedback the
-  controller consumes.  Never MjData/MjModel, never qpos/qvel/framequat.
-- ``PulseCommand`` / ``PulseScheduler``: direction+duration pulse primitive
-  and firmware-faithful arbiter (single outstanding pulse, ``BUSY`` rejects,
-  whole-plant stop, expiry in the physics clock, full event audit).  No
-  position reads anywhere.
-- ``PulseController``: goal regulator that converts estimate packets into at
-  most one bounded proportional pulse at a time (largest joint error first),
-  gated on fresh fully-observed tracked frames, with settle-after-pulse,
-  convergence on several distinct in-tolerance frames, drift
-  re-correction, explicit goal timeout and a stop latch.  No internal
-  position/velocity servo reference, no adaptive gain, no retries.
-- ``PositionIK``: bounded Cartesian position IK on
-  ``scipy.optimize.least_squares`` (trust-region-reflective, manifest joint
-  limits as bounds, weak posture regularisation for the 4-vs-3 redundancy,
-  analytic ``tcp_jacobian``).  Targets that cannot be reached return
-  ``converged=False`` with the achieved error; callers must report the miss,
-  never fake it.
-
-The plant (MJCF ``motor`` actuators) is driven elsewhere by
-``ctrl = electrical direction (+/-1) * fixed reference drive torque``; the
-torque level and joint damping are unidentified numerical references, not
-calibrated worm-drive dynamics.  Everything here is virtual only: no
-serial/hardware transport.
-
-This module stays importable WITHOUT MuJoCo: the pulse classes use only
-numpy + stdlib; scipy is imported solely for the IK.
+Uses ``finger_sim.kinematics.Kinematics`` for FK/Jacobians and provides
+``Observation``, ``PulseCommand``, ``PulseScheduler``, ``PulseController``, and ``PositionIK``.
 """
 
 from __future__ import annotations

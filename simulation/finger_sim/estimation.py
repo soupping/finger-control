@@ -1,62 +1,8 @@
-"""Vision (+ optional IMU) pose estimation for the CAD single-finger rig.
+"""Vision (+ optional multi-IMU) pose estimation for the CAD single-finger rig.
 
-Shared-contract API (runner-facing):
-  * ``PoseEstimator(manifest, use_imu=True, calibration=None).update(...)``:
-    an optional fitted calibration profile (schema ``finger-calibration-1``)
-    applies the calibrated marker1..4 mount transforms to the estimator's
-    PRIVATE manifest copy; the camera stays nominal and is relocalized from
-    fresh ID0 pixels (a persisted profile never seeds the camera).
-    ``set_camera_calibration(camera_from_world, source='micro_calibration')``
-    installs a CURRENT-SESSION pixel-derived extrinsic solution explicitly
-    (never manifest ground truth); once a valid fixed-camera solution exists
-    it stays cached, and the setter is the relocalization path.
-  * ``PoseEstimator.detect_markers(image_bgr)`` and module-level
-    ``detect_markers(image_bgr, dictionary_name)``: real cv2.aruco detection
-    from rendered pixels; never forwards simulated projections.
-  * All forward kinematics / Jacobians come from the shared Pinocchio module
-    ``finger_sim.kinematics.Kinematics`` (URDF-loaded).  No hand-written POE /
-    DH FK path exists in this file; ``PoseEstimator.body_pose`` and
-    ``PoseEstimator.marker_corners_world`` are thin forwarders to the shared
-    ``Kinematics`` instance owned by each estimator.
-
-Honesty rules implemented here:
-  * Camera extrinsics come from PnP on the fixed ID0 board using rendered
-    pixels only (cv2 4.14 ``solvePnPGeneric`` + ``SOLVEPNP_IPPE_SQUARE``,
-    positive-depth branch filter, reprojection threshold, temporal
-    tie-break); extrinsics are cached while the camera stays fixed.
-    ``manifest["camera"]["world_from_camera_cv"]`` is NEVER used in the
-    estimation path; ``truth_world_from_camera`` exists for evaluation only.
-  * Active-marker corners are predicted from Pinocchio FK for candidate ``q``
-    and matched to detected pixels inside a bounded least-squares problem over
-    ``q1..q4`` (bounded by the manifest exploration ranges).
-  * ``"tracked"`` is declared only when the converged problem's Jacobian has
-    full numerical rank over all 4 joints (observable DOF), NOT by marker
-    count.  Rank-deficient observations yield ``"predicted"`` with a
-    ``partial_observable:rank=k/4`` note; insufficient observations give
-    ``"predicted"`` / ``"uninitialized"`` with visible-id counts.  PnP or
-    least-squares failure never yields a fake ``"tracked"`` and there is no
-    ground-truth fallback.
-  * ``use_imu=True`` consumes only runner-supplied multi-IMU packets
-    (``manifest["imus"]``: imu_j1..imu_j4, one 6-axis unit per joint link;
-    noise is added by the runner).  Per sensor the gyro is mapped through
-    the known mounting rotation and that sensor body's shared Pinocchio
-    angular Jacobian; all admitted sensor-frame gyro equations are STACKED
-    into one rank-split least-squares solve for qdot: observable directions
-    (singular values above the rank floor) are solved from the MEASUREMENT
-    alone, only the unobservable nullspace is taken from the prior.
-    Stacking across link1..link4 is what separates
-    the parallel flexion axes (J1/J3/J4).  Each accelerometer is gated
-    independently (norm + its own gyro rate) before its gravity direction
-    joins the pose residual; a sensor that fails the gate contributes
-    nothing.  No magnetometer: six-axis IMUs provide no drift-free absolute
-    heading -- yaw is observable only through vision, gyro-only propagation
-    necessarily drifts there.
-  * Packets are keyed by manifest sensor ``name`` and carry their own
-    simulation-sample timestamp.  Missing, malformed, stale, future-stamped
-    or out-of-order packets exclude that sensor for the step and are
-    reported in ``notes`` / ``imu_sensors`` -- never silently filled in.
-    Losing vision keeps the status ``predicted`` (gyro propagation only),
-    never ``tracked``.
+``PoseEstimator`` relocalizes the camera from ID0 board corners (``SOLVEPNP_IPPE_SQUARE``),
+fits active marker corners through Pinocchio FK (``finger_sim.kinematics.Kinematics``),
+and optionally fuses multi-IMU gyro/accelerometer measurements.
 """
 
 from __future__ import annotations

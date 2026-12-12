@@ -1,20 +1,4 @@
-"""MuJoCo as the bench: physics, four gyros, and a camera that sees the tags.
-
-This is the *hardware* simulation. It answers the same topics the ESP32 and
-the Jetson answer, so apriltag_ros and the joint estimator cannot tell which
-side of the wiring they are on.  The motor endpoints are sim-scoped: this node
-never subscribes or publishes the real wire.
-
-Topics out
-  /finger/imu/link1..4        sensor_msgs/Imu, 100 Hz, measured mount frames
-  /finger/camera/image_rect   sensor_msgs/Image, reliable, rendered tags
-  /finger/camera/camera_info  sensor_msgs/CameraInfo, same snapshot stamp/frame
-  /finger/sim/ground_truth    sensor_msgs/JointState, snapshot stamp
-Topics in
-  /finger/sim/motors/command  sensor_msgs/JointState, J1..J4 radians
-  /finger/sim/arm             std_msgs/Bool
-  /finger/sim/stop            std_srvs/Trigger
-"""
+"""MuJoCo hardware simulation node publishing simulated IMUs, camera frames, and ground truth."""
 from __future__ import annotations
 
 import json

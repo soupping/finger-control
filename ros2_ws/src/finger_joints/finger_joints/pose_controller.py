@@ -21,7 +21,7 @@ from std_srvs.srv import Trigger
 
 NAMES = ["J1", "J2", "J3", "J4"]
 NS = 1_000_000_000
-MOVE_TIMEOUT = 20.
+MOVE_TIMEOUT = 60.
 STOP_TIMEOUT = 2.
 ARM_TIMEOUT = 3.
 ESTIMATE_AGE_NS = 650_000_000
@@ -177,6 +177,21 @@ class PoseController(Node):
                 return f"{name} target {value:+.1f}° outside configured travel {limits}"
         return None
 
+    def _current_axis(self):
+        for name in self.joint_names:
+            if name not in self.results:
+                return name
+        return None
+
+    def _build_setpoint(self):
+        current = self._current_axis()
+        msg = JointState(
+            name=self.joint_names,
+            position=[value if name == current else NAN
+                      for name, value in zip(self.joint_names, self.active.setpoints.position)])
+        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(self.last_id, NS)
+        return msg
+
     def dispatch(self, values, plan):
         start, delta = plan
         self.last_id = max(time.time_ns(), self.last_id + 1)
@@ -184,7 +199,7 @@ class PoseController(Node):
         targets.header.stamp.sec, targets.header.stamp.nanosec = divmod(self.last_id, NS)
         self.active = Move(targets, values, start, delta, time.monotonic() + MOVE_TIMEOUT)
         self.results = {name: {"state": "skipped"} for name, v in zip(NAMES, values) if isnan(v)}
-        self.setpoints.publish(targets)
+        self.setpoints.publish(self._build_setpoint())
         self.report("accepted")
 
     def poll_arm(self):
@@ -286,6 +301,8 @@ class PoseController(Node):
         self.results[name] = {"state": "reached", "estimate_deg": result.get("estimate_deg")}
         if len(self.results) == len(NAMES):
             self.finish("reached", "all requested axes reached; motor output released")
+        else:
+            self.setpoints.publish(self._build_setpoint())
 
     def tick(self):
         self.publish_state()
@@ -301,13 +318,8 @@ class PoseController(Node):
         elif time.monotonic() >= move.deadline:
             self.finish("incomplete", "timeout waiting for the remaining axes")
         else:
-            # Keep the goal ID but stop renewing axes that already finished, so
-            # a restarted joint cannot redrive a completed axis from old setpoints.
-            renew = JointState(name=self.joint_names,
-                               position=[NAN if name in self.results else value
-                                         for name, value in zip(self.joint_names, move.setpoints.position)])
-            renew.header.stamp.sec, renew.header.stamp.nanosec = divmod(self.last_id, NS)
-            self.setpoints.publish(renew)
+            # Renew only the currently active axis in J1->J4 sequential order.
+            self.setpoints.publish(self._build_setpoint())
 
     def finish(self, state, message, goal=None):
         self.report(state, message, goal=goal, dispatched=self.active is not None)

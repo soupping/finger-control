@@ -1,43 +1,8 @@
 """Startup camera + micro-motion mount calibration (simulation only).
 
-User-facing problem: every startup the phone/extrinsics must be relocalized
-from pixels, and the link markers (IDs 1..4) may be mounted with small
-assembly errors.  This module implements the honest, bounded identification
-stage agreed in the calibration contract:
-
-  * ``apply_simulated_mount_errors``: evaluator-side injection of a startup
-    camera pose error plus small rigid mounting errors on the moving marker
-    tabs.  It modifies ONLY the compiled ``MjModel`` (camera + marker/tab
-    visual geoms); the manifest stays nominal.  The returned dict is
-    EVALUATION TRUTH and must never reach the estimator or the optimizer.
-  * ``CalibrationSession``: bounded single-joint micro-motion data collection.
-    It sees only pixels, the ``imu_j4`` tip gyro packet and absolute
-    ``data.time`` stamps -- never MjData/qpos/qvel or true extrinsics.  Motion is issued as
-    one-directional pulse trains through the shared ``PulseScheduler``
-    (one outstanding pulse, no queue).  Per joint it infers the sensor-frame
-    rotation axis from the measured gyro cloud (mean/PCA), integrates the
-    bias-corrected projection (``scipy.integrate.cumulative_trapezoid``,
-    settling tail included) and labels every image with
-    ``declared_reference + relative IMU angle``.  Axis sign is checked against
-    the nominal IMU mount + Pinocchio angular Jacobian: a measured axis that
-    is anti-parallel to the declared polarity REJECTS the session (suggesting
-    a ``direction_signs`` fix) instead of silently hiding a flipped motor.
-  * ``_fit``: joint bounded least-squares (SciPy) of the camera extrinsics
-    plus four rigid marker mount corrections against the raw pixel corners
-    via ``cv2.projectPoints``.  Pinocchio body poses are precomputed once per
-    unique IMU-derived label.  Weak CAD priors are reported explicitly and
-    EXCLUDED from the observability rank/conditioning, which is computed on
-    pixel-measurement Jacobian rows only.
-  * ``apply_marker_calibration`` / ``calibrated_manifest``: schema-checked
-    loading of a fitted marker-mount profile.  A persisted profile NEVER
-    carries a reusable camera: every startup relocalizes the camera from
-    fresh ID0 pixels; the session camera is ``session_camera_from_world`` and
-    only valid for the session that fitted it.
-
-Safety/honesty rules: an explicit reference joint pose is mandatory input;
-no qpos labels; abort on missing/lost markers, non-monotonic or non-finite
-packets, budget overrun, insufficient or excessive excursion, axis mismatch;
-failures never fabricate a calibration result.
+Includes evaluator mount-error injection (`apply_simulated_mount_errors`),
+bounded single-joint micro-motion collection (`CalibrationSession`),
+joint least-squares fitting (`_fit`), and schema-checked profile loading.
 """
 
 from __future__ import annotations

@@ -3,30 +3,7 @@
 """
 fingerctl — finger-control 工作流工具（远程编译 / 拉取产物 / 本地烧录 / 串口监视）
 
-默认工程是唯一部署固件 firmware/microros_esp32s3；--project 仍可显式选择
-仓库内的其他 PlatformIO 工程。
-
-设计约定（与项目安全规则一致）：
-  * 本脚本不发送任何运动指令；烧录后由 ROS 侧控制。
-  * 本地烧录必须显式 --port，且必须显式 --motor-power-off 确认电机电源已断开。
-  * 远程同步只做增量覆盖（rsync -a，绝不使用 --delete），目标固定在
-    远程独立子目录，不触碰远程原有 STM32 工程。
-  * include/network_config.local.h 若存在，会随源码同步到用户指定的远程
-    工程，并把远程副本权限收为 600；脚本从不回显其内容。
-  * 产物默认落在仓库根的 artifacts/<工程名>/（已被 .gitignore 忽略）。
-  * 只下载"构建成功"的产物：远程构建成功后才写入
-    .finger_manifest.sha256 / .finger_build_ok，fetch 校验 sha256 与时间戳，
-    缺一不可；flash 再校验一次并拒绝陈旧产物（可用 --allow-stale 强制）。
-
-依赖：
-  * Python 3.8+ 标准库。
-  * pyserial（仅 monitor --engine pyserial 需要）：自动复用
-    ~/.platformio/penv 内已有的 pyserial，不安装任何东西。
-  * 本机 pio / esptool：默认 ~/.platformio/penv/bin/ 下，可用参数或环境变量覆盖。
-  * 远程：免密 ssh（BatchMode）+ rsync + pio（默认用 stm32-platformio/.venv 里的）。
-
-所有路径均相对本脚本位置解析，与当前工作目录无关。
-本脚本及其用法未经实机验证；实机操作由主代理执行。
+默认工程为 firmware/microros_esp32s3，可通过 --project 指定其他 PlatformIO 工程。
 """
 
 from __future__ import annotations

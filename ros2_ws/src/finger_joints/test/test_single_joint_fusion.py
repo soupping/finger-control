@@ -72,9 +72,57 @@ class FusionTest(unittest.TestCase):
         for k in range(1, 51):
             for filt in (high, low):
                 filt.predict(k * 10_000_000, 0.)
-        high.correct(500_000_000, math.radians(8), math.radians(1))
-        low.correct(500_000_000, math.radians(8), math.radians(8))
+        for stamp in (300_000_000, 400_000_000, 500_000_000):
+            high.correct(stamp, math.radians(8), math.radians(1))
+            low.correct(stamp, math.radians(8), math.radians(8))
         self.assertGreater(high.angle, 3 * low.angle)
+
+    def test_delayed_video_cannot_brake_gyro_or_learn_false_bias(self):
+        # 30 deg/s for 1.5 s; 800 ms transport plus 100 ms detector lag.
+        filt = self.start()
+        for k in range(1, 301):
+            t = k * 10_000_000
+            filt.predict(t, math.radians(30 if k <= 150 else 0))
+            if k % 10 == 0 and k >= 20:
+                seen = min(45, max(0, (k - 90) * .3))
+                filt.correct(t - 100_000_000, math.radians(seen), math.radians(1))
+                self.assertLessEqual(t - filt.last_vision, 100_000_000)
+            self.assertAlmostEqual(filt.bias, 0.)
+            self.assertAlmostEqual(filt.angle, filt.imu_angle)
+            self.assertAlmostEqual(math.degrees(filt.angle), min(k * .3, 45), delta=.16)
+        self.assertEqual(filt.status, "inside_interval")
+
+    def test_motor_start_does_not_learn_bias_before_rate_crosses_threshold(self):
+        filt = self.start()
+        for k in range(1, 7):
+            t = k * 60_000_000
+            filt.predict(t, math.radians(.5))
+            filt.correct(t, math.radians(15), .02, driving=True)
+        self.assertAlmostEqual(filt.angle, filt.imu_angle)
+        self.assertAlmostEqual(filt.bias, 0.)
+        self.assertEqual(filt.last_vision, t)
+
+    def test_no_moving_initialization_or_stale_post_gap_reference(self):
+        filt = HingeEKF(0.)
+        filt.predict(0, math.radians(20))
+        self.assertFalse(filt.correct(0, 0., .02))
+        for k in range(1, 121):
+            filt.predict(k * 10_000_000, 0.)
+        self.assertFalse(filt.correct(900_000_000, 0., .02))
+        self.assertTrue(filt.correct(1_200_000_000, .4, .02))
+        filt.predict(1_400_000_000, 0.)
+        self.assertFalse(filt.correct(1_400_000_000, .1, .02))
+        self.assertFalse(filt.fresh(1_400_000_000))
+
+    def test_spurious_frames_cannot_accumulate_drift_consensus(self):
+        filt = self.start()
+        for k, angle in enumerate((18, 18, -15, 12, 12, 0), 1):
+            t = k * 80_000_000
+            filt.predict(t, 0.)
+            filt.correct(t, math.radians(angle), .02)
+            self.assertFalse(filt.correct(t, math.radians(angle), .02))
+            self.assertAlmostEqual(filt.angle, 0.)
+            self.assertAlmostEqual(filt.bias, 0.)
 
     def test_asynchronous_visual_updates_do_not_distort_slow_or_fast_periods(self):
         for period_s in (1., 8.):
@@ -89,5 +137,5 @@ class FusionTest(unittest.TestCase):
                     if k % 9 == 0:
                         truth = 15 * (1 - math.cos(w * (t + .004)))
                         filt.correct(k * sample_ns + 4_000_000, math.radians(truth), math.radians(2))
-                    truth = 15 * (1 - math.cos(w * filt.cursor / 1e9))
+                    truth = 15 * (1 - math.cos(w * t))
                     self.assertLess(abs(math.degrees(filt.angle) - truth), .1)

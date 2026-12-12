@@ -1,55 +1,7 @@
-"""Automatic discovery of the raw electrical channel -> logical joint mapping.
+"""Automatic discovery of electrical channel -> logical joint mapping and polarity.
 
-Answers "which physical motor wire drives J1..J4 and with which polarity"
-from actual camera pixels and gyro packets ONLY.  No serial/hardware action,
-no MuJoCo import, and no access to plant truth (qpos, actuators, camera
-ground truth) exists anywhere in this module.
-
-Two public names:
-
-``MotorMapping(joint_to_channel, direction_signs)``
-    Validated learned mapping.  ``joint_to_channel[j]`` is the zero-based RAW
-    electrical channel that drives logical joint ``j``; ``direction_signs[j]``
-    is the electrical sign that produces POSITIVE motion of logical joint
-    ``j`` (the existing ``pulse_control.direction_signs`` convention, kept
-    unchanged).  ``route_joint_drives`` permutes logical-slot electrical-signed
-    values into raw channel slots (permutation ONLY, never multiplies signs);
-    ``apply_scene`` returns an independent scene copy with
-    ``pulse_control.direction_signs`` replaced by the learned signs.
-
-``MotorIdentificationSession(manifest, full_scene, reference_q_rad)``
-    Bounded identification stage driven by the runner exactly like
-    ``CalibrationSession``: ``observe_imu`` every physics step, ``observe_image``
-    at the camera rate, ``tick(data.time)``, and plant drive
-    ``session.scheduler.directions * drive_torque`` where scheduler motor
-    indices are RAW electrical channels.  On success ``result()`` returns a
-    ``finger-motor-mapping-1`` profile; failure/abort latches ``failed_reason``
-    and no profile is ever produced.
-
-Method (per shared contract): stationary gyro bias + full-ID baseline frames
--> pixel-derived ID0 camera pose (PnP on rendered pixels, estimator pattern)
--> per RAW channel: +3 short pulses then -3 return pulses (settle after every
-pulse) -> measured settled CORNER DISPLACEMENTS versus baseline are matched
-against per-candidate Pinocchio-projected corner displacement fields for all
-four logical-joint hypotheses (nominal mounts; constant small marker mounting
-errors cancel in the displacement).  Signed scalar angle per candidate is fit
-with :func:`scipy.optimize.least_squares`; a full FOUR-joint increment fit
-cross-checks every channel against coupled/secondary movement.  Strict gates:
-unique best candidate (margin), fit RMSE, excitation, forward/reverse
-agreement, near-baseline return, one-to-one assignment.  Ambiguous, coupled,
-duplicate or unobservable outcomes latch a failure instead of forcing a
-bijection.  Gyro is used only as a norm-based excursion/return guard (it never
-classifies, because J1/J3/J4 axes are parallel).
-
-Concrete thresholds added by the core owner, from the parent's real-render
-probes (nominal AND seed7 perturbed camera/marker mounts, 3x12 ms pulses):
-measured true-hypothesis pixel-fit RMSE 0.058-0.204 px, runner-up gaps
-0.106-0.50 px, so ``max_fit_rmse_px=0.25`` with ``min_candidate_margin_px=0.06``.
-Coupled cross-check: normal single-joint full fits leave secondary joints
-< 0.15 deg, the parent's coupled J3+J4 fixture shows 0.667 deg secondary and
-+0.119 px full-fit improvement, so the gate fires at secondary >= 0.30 deg AND
-improvement >= 0.06 px.  The parent may re-tune these numbers from real
-evidence only.
+Probes each raw motor channel with short pulses and matches settled AprilTag corner
+displacements against Pinocchio-projected candidate joint motions.
 """
 
 from __future__ import annotations

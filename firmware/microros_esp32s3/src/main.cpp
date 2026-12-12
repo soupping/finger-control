@@ -1,30 +1,5 @@
 // micro-ROS firmware for the four-motor finger (ESP32-S3 N16R8).
-//
-// Contract (see README.md):
-//   /finger/imu/link1..4      sensor_msgs/msg/Imu, 100 Hz, frames link1_imu..link4_imu,
-//                             header.stamp = acquisition time of each snapshot
-//   /finger/imu/status        std_msgs/msg/UInt32MultiArray, ~1 Hz, four rows
-//                             CH0..CH3 of [state,address,who,sequence]; no Header,
-//                             published even before the NTP clock is valid
-//   /finger/motor/J1..J4      std_msgs/msg/Float64, one absolute motor-model
-//                             target [rad] per joint; NaN releases that joint
-//   /finger/motors/state      sensor_msgs/msg/JointState, names J1..J4, dead-reckoned
-//                             positions [rad], stamped at publish time
-//   /finger/motors/armed      std_msgs/msg/Bool, arm latch
-//   /finger/motors/fault      std_msgs/msg/Bool, latched servo fault
-//   /finger/stop              std_srvs/srv/Trigger: stop + disarm
-//   /finger/arm               std_msgs/msg/Bool: arm (refused while the clock is invalid)
-//
-// Time: one NTP sync per boot; the Unix-minus-monotonic offset is frozen at the
-// sync instant and every stamp is derived from it. There is no uptime or
-// arrival-time fallback: before the first sync the clock is invalid, IMU and
-// motor state are suppressed and arming is refused.
-//
-// Safety: disarmed at boot, commands ignored unless armed, one independent
-// 150 ms receipt watchdog per joint, no software angle limits (the model
-// follows any finite target). Three missed agent probes drop an armed
-// session, with extra grace when disarmed. WiFi loss and executor errors
-// still stop and disarm immediately.
+// See firmware/microros_esp32s3/README.md for topic and service contracts.
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_timer.h>
@@ -790,8 +765,6 @@ void setup() {
     (void)WiFi.setSleep(false);  // keep UDP latency low
     (void)WiFi.begin(cfg::WIFI_SSID, cfg::WIFI_PASSWORD);
   } else {
-    // Offline/default build: no usable credentials in tracked files. Keep the
-    // board disarmed and leave the WiFi state machine untouched.
     Serial.println(
         "network config missing or invalid: WiFi and agent disabled; copy "
         "include/network_config.example.h to include/network_config.local.h");

@@ -15,10 +15,11 @@
       "zero": {
         "path": "j1/zero.json",
         "source": {
-          "path": "simulation/results/physical-motion/ros-apriltag-zero-20261129-150210/zero-reference.json",
-          "sha256": "015b2239a1b47f759e5128a1f9bc80a4a80e29c0eff6cd0750fe3ab05c94db29",
-          "schema": "finger-ros-id0-zero-1",
-          "created_utc": "2026-11-29T15:02:20Z"
+          "path": "simulation/results/physical-motion/napa-zero-20261212T111231Z/raw.json",
+          "sha256": "01aad68955cac16aefad0e248e3d4834f5fa2d2e746bc0382f711fd1c71100e0",
+          "schema": "finger-napa-synchronized-stationary-capture/1",
+          "created_utc": "2026-12-12T11:12:40.095580+00:00",
+          "detector": "napa 0.6.2 min_tag_px=20 threads=4"
         }
       },
       "trials": [
@@ -48,10 +49,11 @@
       "zero": {
         "path": "j2/zero.json",
         "source": {
-          "path": "simulation/results/physical-motion/j2-zero-20261130T032725Z.json",
-          "sha256": "9ed200afadd8d9c712329b65c770329e8bc77e1a10c5bd25586c574e7b64f902",
-          "schema": "finger-j2-zero/1",
-          "created_utc": "2026-11-30T03:27:32.326598+00:00"
+          "path": "simulation/results/physical-motion/napa-zero-20261212T111231Z/raw.json",
+          "sha256": "01aad68955cac16aefad0e248e3d4834f5fa2d2e746bc0382f711fd1c71100e0",
+          "schema": "finger-napa-synchronized-stationary-capture/1",
+          "created_utc": "2026-12-12T11:12:40.095580+00:00",
+          "detector": "napa 0.6.2 min_tag_px=20 threads=4"
         }
       },
       "trials": [
@@ -81,10 +83,11 @@
       "zero": {
         "path": "j3/zero.json",
         "source": {
-          "path": "simulation/results/physical-motion/ros-apriltag-zero-20261129-150210/zero-reference.json",
-          "sha256": "015b2239a1b47f759e5128a1f9bc80a4a80e29c0eff6cd0750fe3ab05c94db29",
-          "schema": "finger-ros-id0-zero-1",
-          "created_utc": "2026-11-29T15:02:20Z"
+          "path": "simulation/results/physical-motion/napa-zero-20261212T111231Z/raw.json",
+          "sha256": "01aad68955cac16aefad0e248e3d4834f5fa2d2e746bc0382f711fd1c71100e0",
+          "schema": "finger-napa-synchronized-stationary-capture/1",
+          "created_utc": "2026-12-12T11:12:40.095580+00:00",
+          "detector": "napa 0.6.2 min_tag_px=20 threads=4"
         }
       },
       "trials": [
@@ -114,10 +117,11 @@
       "zero": {
         "path": "j4/zero.json",
         "source": {
-          "path": "simulation/results/physical-motion/ros-apriltag-zero-20261129-150210/zero-reference.json",
-          "sha256": "015b2239a1b47f759e5128a1f9bc80a4a80e29c0eff6cd0750fe3ab05c94db29",
-          "schema": "finger-ros-id0-zero-1",
-          "created_utc": "2026-11-29T15:02:20Z"
+          "path": "simulation/results/physical-motion/napa-zero-20261212T111231Z/raw.json",
+          "sha256": "01aad68955cac16aefad0e248e3d4834f5fa2d2e746bc0382f711fd1c71100e0",
+          "schema": "finger-napa-synchronized-stationary-capture/1",
+          "created_utc": "2026-12-12T11:12:40.095580+00:00",
+          "detector": "napa 0.6.2 min_tag_px=20 threads=4"
         }
       },
       "trials": [

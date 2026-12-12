@@ -23,6 +23,7 @@ setup(
         "console_scripts": [
             "hardware_sim = finger_sim.hardware_sim:main",
             "joint_view = finger_sim.joint_view:main",
+            "pose_planner = finger_sim.pose_planner:main",
             "joint_accuracy = finger_sim.joint_accuracy:main",
             "joint_trajectory = finger_sim.trajectory:main",
         ],

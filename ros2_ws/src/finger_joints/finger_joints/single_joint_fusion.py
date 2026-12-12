@@ -26,10 +26,16 @@ def unit(v):
 
 
 class HingeEKF:
-    """Two-state Kalman filter with a visual resolution interval on the circle."""
+    """Integrate gyro motion; only stationary tags can correct angle and bias."""
+
+    # Jetson labels decoded frames on receipt. The bench stream trailed the
+    # gyro by ~0.8–0.9 s. Require a *frame stamp* past settling, not just a
+    # callback arriving after the wait.
+    SETTLE_NS = 1_100_000_000
+    MOTION_RATE = radians(1)
 
     def __init__(self, bias, deadband=radians(5)):
-        self.t = self.cursor = self.last_vision = None
+        self.t = self.last_vision = None
         self.angle = self.imu_angle = None
         self.rate = 0.0
         self.bias = self.initial_bias = bias
@@ -38,37 +44,57 @@ class HingeEKF:
         self.innovation = self.vision_sigma = None
         self.status = "awaiting_vision"
         self.candidate = None
+        self.last_motion = None
+        self.last_frame = None
+
+    def settled(self, stamp):
+        return self.last_motion is None or stamp - self.last_motion >= self.SETTLE_NS
 
     def _advance(self, stamp, rate):
-        dt = (stamp - self.cursor) / NS
-        self.cursor = stamp
+        dt = (stamp - self.t) / NS
         if self.angle is not None:
             self.angle = wrap(self.angle + (rate - self.bias) * dt)
             self.imu_angle = wrap(self.imu_angle + (rate - self.initial_bias) * dt)
-            self.p00 += dt * (dt * self.p11 - 2 * self.p01 + radians(1.5)**2)
+            self.p00 += dt * (dt * self.p11 - 2 * self.p01 + radians(1.0)**2)
             self.p01 -= dt * self.p11
-            self.p11 += dt * radians(.3)**2
+            self.p11 += dt * radians(.15)**2
 
     def predict(self, stamp, rate):
         if not isfinite(rate) or self.t is not None and stamp <= self.t:
             return False
+        if abs(rate - self.initial_bias) > self.MOTION_RATE:
+            self.last_motion = stamp
+            self.candidate = None
         if self.t is None or stamp - self.t > 90_000_000:
-            self.cursor = stamp
+            if self.t is not None:
+                # Motion during a gap is unknown. Do not re-seed from a
+                # delayed image of the pose before the gap.
+                self.last_motion = stamp
             self.angle = self.imu_angle = self.last_vision = self.candidate = None
             self.status = "awaiting_vision"
         else:
-            fraction = (self.cursor - self.t) / (stamp - self.t)
-            self._advance(stamp, self.rate + (rate - self.rate) * (1 + fraction) / 2)
+            self._advance(stamp, (self.rate + rate) / 2)
         self.t, self.rate = stamp, rate
         return True
 
-    def correct(self, stamp, angle, sigma):
-        if (self.t is None or not self.cursor <= stamp <= self.t + 90_000_000
+    def correct(self, stamp, angle, sigma, *, driving=False):
+        if (self.t is None or not self.t - 600_000_000 < stamp <= self.t + 90_000_000
                 or not (isfinite(angle) and isfinite(sigma) and sigma > 0)
-                or self.last_vision is not None and stamp <= self.last_vision):
+                or self.last_frame is not None and stamp <= self.last_frame):
             return False
-        self._advance(stamp, self.rate)
+        self.last_frame = stamp
         self.vision_sigma = sigma
+        if driving or not self.settled(stamp):
+            self.candidate = None
+            # Visibility still matters to the motion interlock. Never rewind
+            # the gyro, learn bias, or initialize from a moving image.
+            if self.angle is not None:
+                self.last_vision = stamp
+                self.status = "gyro_tracking"
+            self.innovation = None
+            return False
+        # A stationary observation applies at the current IMU state. Keep the
+        # integration cursor on IMU timestamps even for asynchronous frames.
         if self.angle is None:
             self.angle = self.imu_angle = wrap(angle)
             self.p00, self.p01 = sigma**2 + self.deadband**2 / 3, 0.
@@ -93,16 +119,15 @@ class HingeEKF:
                 self.status = "inside_interval"
                 return True
             s = self.p00 + sigma**2
-            if abs(residual) > 4 * sqrt(s):
-                previous = self.candidate
-                count = (previous[2] + 1 if previous and 0 < stamp - previous[0] < .5 * NS
-                         and abs(wrap(innovation - previous[1])) < radians(4) else 1)
-                self.candidate = (stamp, innovation, count)
-                if count < 3:
-                    self.status = "awaiting_consensus"
-                    return False
-            else:
-                self.candidate = None
+            # Require consistent absolute observations, not innovations:
+            # the latter change as each bounded correction is applied.
+            previous = self.candidate
+            count = (previous[2] + 1 if previous and stamp - previous[0] < .5 * NS
+                     and abs(wrap(angle - previous[1])) < radians(4) else 1)
+            self.candidate = (stamp, angle, count)
+            if count < 3:
+                self.status = "awaiting_consensus"
+                return False
             # Inflate R instead of clipping state independently of covariance.
             s = max(s, self.p00 * abs(residual) / radians(2))
             k0, k1 = self.p00 / s, self.p01 / s
@@ -138,6 +163,11 @@ class Calibration:
         # Operator forward poses and archived gravity/pulses establish the
         # polarity: M4 (J1) and M1 (J2) are negative forward, M3/M2 positive.
         self.forward_motor_sign = -1 if joint in (1, 2) else 1
+        # IMU axis polarity and motor output polarity are independent. J3's
+        # motor wiring is opposite to its calibrated IMU/optical axis.
+        self.motor_sign = zero.get("motor_sign", self.forward_motor_sign)
+        if self.motor_sign not in (-1, 1):
+            raise ValueError(f"J{joint} motor_sign must be -1 or +1")
         imu = zero["imu"]
         links = (joint,) if joint == 1 else (joint - 1, joint)
         if joint == 2:

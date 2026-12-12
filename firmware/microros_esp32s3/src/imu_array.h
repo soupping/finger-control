@@ -1,17 +1,5 @@
 #pragma once
-// Hardware I2C + TCA9548A CH0..CH3 acquisition, isolated from the micro-ROS loop.
-// The acquisition task pinned to core 0 does all I2C; the main loop only copies
-// snapshots and diagnostics under a short spinlock and never touches the bus.
-//
-// A channel whose startup configuration was missed, or whose sample reads keep
-// failing, is not written off for the rest of the boot. The acquisition task
-// retries one such channel at a time, at a per-channel staggered interval of at
-// least one second, and only after every ready channel in the same sweep read
-// successfully. An absent sensor stops after the two address probes; the
-// multi-write configuration stage runs only after an address ACK, and a failing
-// stage returns immediately. With the bounded Wire timeout, one attempt costs a
-// few timeouts at worst, once per second, so it can delay but never replace the
-// healthy channels' acquisition.
+// Hardware I2C + TCA9548A CH0..CH3 acquisition task (pinned to core 0).
 #include <Arduino.h>
 
 #include <atomic>
@@ -30,10 +18,7 @@ struct ImuSnapshot {
   float temp_c = 0.0f;
 };
 
-// Exact stage reached by the last acquisition outcome. These are transaction
-// results, not electrical diagnoses: state 3 means both address probes failed,
-// it does not claim that the sensor is physically absent. States 3 and 4 leave
-// `address` zero because no single sensor address was selected.
+// Last acquisition outcome for a channel.
 enum class ImuDiagState : uint8_t {
   kOk = 0,                // last sample read succeeded and is stored valid
   kNoSample = 1,          // waiting: no valid sample since configuration

@@ -32,7 +32,7 @@ class JointControllerTest(unittest.TestCase):
         cal = SimpleNamespace(joint=joint, imu_links=tuple(range(max(1, joint - 1), joint + 1)),
                               axis=np.array([0., 1., 0.]), child_bias=np.zeros(3),
                               parent_bias=np.zeros(3), parent_gravity=np.array([1., 0., 0.]),
-                              forward_motor_sign=sign)
+                              forward_motor_sign=sign, motor_sign=sign)
         node = JointController(cal, travel)
         if travel is not None:
             for timer in node.timers:
@@ -115,6 +115,21 @@ class JointControllerTest(unittest.TestCase):
             self.estimate_pubs[joint - 1].publish(message)
         self.spin_for(controller, .1)
 
+    def feed(self, controller, angle, *, source='fused', vision_stamp=None):
+        now = time.time_ns()
+        controller.state.append((now, now, (0., 0., 0., 0.)))
+        vision_stamp = now - LAG if vision_stamp is None else vision_stamp
+        controller.feedback = (now - LAG, angle, 0., source)
+        controller.raw_vision = (vision_stamp, angle, .04)
+        controller.ekf.last_vision = vision_stamp
+        return now
+
+    def stationary(self, controller, angle):
+        now = self.feed(controller, angle)
+        stamp = now - LAG
+        controller.ekf.last_motion = stamp - controller.ekf.SETTLE_NS - 300_000_000
+        controller.rest_frames.extend((stamp - dt, angle) for dt in (200_000_000, 100_000_000, 0))
+
     def wait_state(self, controller, statuses, state, start=0, timeout=1.5):
         self.spin_until(controller, lambda: any(
             record['state'] == state for record in statuses[start:]), timeout)
@@ -159,12 +174,12 @@ class JointControllerTest(unittest.TestCase):
                       if any(isfinite(value) for value in message.position))
                  for sink in sinks]
         self.assertEqual(len({stamp_ns(message) for message in first}), 1)
-        for index, value in enumerate((10., 5., 20., 20.)):
-            for message in first:
-                self.assertAlmostEqual(message.position[index], radians(value))
+        for message in first:
+            self.assertAlmostEqual(message.position[0], radians(10.))
+            self.assertTrue(all(isnan(message.position[i]) for i in range(1, 4)))
         self.assertEqual(arms, [True])
         self.assertTrue(all(stamp_ns(message) == stamp_ns(first[0])
-                            and list(message.position) == list(first[0].position)
+                            and np.allclose(message.position, first[0].position, equal_nan=True)
                             for message in self.finite_setpoints(sinks)))
 
     def test_read_only_group_target_does_not_arm(self):
@@ -418,20 +433,17 @@ class JointControllerTest(unittest.TestCase):
         self.spin_until(controller, lambda: controller.target_rad is not None)
         self.assertAlmostEqual(controller.target_rad, radians(15))
 
-        now = time.time_ns()
-        controller.state.append((now, now, (0., 0., 0., 0.)))
-        controller.feedback = (now - LAG, radians(7), 0., "fused")
-        controller.ekf.last_vision = now - LAG
-        controller.raw_vision = (now - LAG, radians(7), .04)
+        self.stationary(controller, radians(7))
         controller.control()
         self.spin_until(controller, lambda: bool(motors))
         self.assertLess(motors[-1], 0.)  # FWD motion with a negative motor sign
 
-        controller.feedback = (now - LAG, radians(15), 0., "fused")
-        controller.raw_vision = (now - LAG, radians(15), .04)
-        controller.ekf.last_vision = now - LAG
+        self.feed(controller, radians(15))
         controller.control()
         self.spin_until(controller, lambda: len(motors) >= 2 and isnan(motors[-1]))
+        self.assertIsNotNone(controller.target_rad)
+        self.stationary(controller, radians(15))
+        controller.control()
         self.assertIsNone(controller.target_rad)
         self.spin_until(controller, lambda: any(r['state'] == 'reached' for r in statuses))
         released = len(motors)
@@ -442,11 +454,7 @@ class JointControllerTest(unittest.TestCase):
         self.assertEqual(len(motors), released)  # arrival releases and stops driving
 
         if mode == 'drift':
-            now = time.time_ns()
-            controller.state.append((now, now, (0., 0., 0., 0.)))
-            controller.feedback = (now - LAG, radians(5), 0., "fused")
-            controller.ekf.last_vision = now - LAG
-            controller.raw_vision = (now - LAG, radians(5), .04)
+            self.stationary(controller, radians(5))
             target_pub.publish(Float64(data=15.))
             self.spin_until(controller, lambda: controller.target_rad is not None)
             self.assertGreater(controller.direct_deadline, time.monotonic())
@@ -464,6 +472,193 @@ class JointControllerTest(unittest.TestCase):
             target_pub.publish(Float64(data=15.))
             self.spin_until(controller, lambda: controller.target_rad is not None)
             self.assertAlmostEqual(controller.target_rad, radians(15))
+
+    def test_arrival_uses_imu_when_vision_is_stale(self):
+        controller = self.controller(3, (0., radians(98)), sign=-1.)
+        motors, statuses = [], []
+        self.probe.create_subscription(
+            Float64, '/finger/motor/J3', lambda msg: motors.append(msg.data), 10)
+        self.probe.create_subscription(
+            String, '/finger/j3/target_status',
+            lambda msg: statuses.append(json.loads(msg.data)), 10)
+        target_pub = self.probe.create_publisher(Float64, '/finger/j3/target_deg', 10)
+        self.spin_until(controller, lambda: controller.motor.get_subscription_count() == 1
+                        and controller.result.get_subscription_count() == 1
+                        and target_pub.get_subscription_count() == 1)
+        self.set_motion(controller)
+        target_pub.publish(Float64(data=15.))
+        self.spin_until(controller, lambda: controller.target_rad is not None)
+
+        self.stationary(controller, radians(10.))
+        controller.control()
+        self.spin_until(controller, lambda: bool(motors))
+        self.assertEqual(motors[-1], -1.)
+        self.assertTrue(controller.driving)
+
+        # Tolerance reached while the gyro is still moving: release now, but
+        # do not claim arrival before a settled post-motion observation.
+        self.feed(controller, radians(15.))
+        controller.control()
+        self.spin_until(controller, lambda: motors and isnan(motors[-1])
+                        and any(r['state'] == 'blocked' for r in statuses))
+        self.assertFalse(controller.driving)
+        self.assertEqual(controller.target_rad, radians(15))
+        self.assertNotIn('reached', [r['state'] for r in statuses])
+        self.assertIn('stationary', statuses[-1]['message'])
+
+        # Coasting out of tolerance must not restart the motor every tick.
+        released = len(motors)
+        self.feed(controller, radians(18.))
+        for _ in range(3):
+            controller.control()
+            rclpy.spin_once(controller, timeout_sec=.01)
+            rclpy.spin_once(self.probe, timeout_sec=.01)
+        self.assertEqual(len(motors), released)
+        self.assertFalse(controller.driving)
+        self.assertNotIn('reached', [r['state'] for r in statuses])
+
+        # Settled gyro: arrival is confirmed from the IMU even though the
+        # freshest tag predates the stop.  AprilTag is optional, not a gate.
+        settle_at = time.time_ns() - 100_000_000
+        controller.ekf.last_motion = settle_at - controller.ekf.SETTLE_NS
+        self.feed(controller, radians(15.), vision_stamp=settle_at - 100_000_000)
+        controller.control()
+        self.spin_until(controller, lambda: any(
+            r['state'] == 'reached' for r in statuses))
+        self.assertIsNone(controller.target_rad)
+        self.assertEqual(len(motors), released)
+
+    def test_coasting_after_release_holds_until_settled_then_recovers(self):
+        controller = self.controller(4, (0., radians(45)))
+        motors, statuses = [], []
+        self.probe.create_subscription(
+            Float64, '/finger/motor/J4', lambda msg: motors.append(msg.data), 10)
+        self.probe.create_subscription(
+            String, '/finger/j4/target_status',
+            lambda msg: statuses.append(json.loads(msg.data)), 10)
+        target_pub = self.probe.create_publisher(Float64, '/finger/j4/target_deg', 10)
+        self.spin_until(controller, lambda: controller.motor.get_subscription_count() == 1
+                        and controller.result.get_subscription_count() == 1
+                        and target_pub.get_subscription_count() == 1)
+        self.set_motion(controller)
+        target_pub.publish(Float64(data=30.))
+        self.spin_until(controller, lambda: controller.target_rad is not None)
+
+        self.stationary(controller, radians(20.))
+        controller.control()
+        self.spin_until(controller, lambda: bool(motors))
+        self.assertEqual(motors[-1], 1.)
+
+        self.feed(controller, radians(30.))
+        controller.control()
+        self.spin_until(controller, lambda: motors and isnan(motors[-1]))
+        released = len(motors)
+
+        # An intervening delayed frame trips the disagreement gate without
+        # cancelling the wait for the motor to settle.
+        self.feed(controller, radians(34.))
+        controller.raw_vision = (time.time_ns() - LAG, radians(10.), .04)
+        controller.control()
+        # Four degrees out and still coasting: hold the release.
+        self.feed(controller, radians(34.))
+        for _ in range(3):
+            controller.control()
+            rclpy.spin_once(controller, timeout_sec=.01)
+            rclpy.spin_once(self.probe, timeout_sec=.01)
+        self.assertEqual(len(motors), released)
+        self.assertFalse(controller.driving)
+        self.assertNotIn('reached', [r['state'] for r in statuses])
+
+        # Once settled with post-motion vision, a genuine error resumes drive.
+        self.stationary(controller, radians(34.))
+        controller.control()
+        self.spin_until(controller, lambda: len(motors) > released)
+        self.assertEqual(motors[-1], -1.)  # 34 -> 30 requires reverse
+        self.assertTrue(controller.driving)
+
+    def test_optical_only_without_gyro_anchor_cannot_drive(self):
+        controller = self.controller(4, (0., radians(45)))
+        motors, statuses = [], []
+        self.probe.create_subscription(
+            Float64, '/finger/motor/J4', lambda msg: motors.append(msg.data), 10)
+        self.probe.create_subscription(
+            String, '/finger/j4/target_status',
+            lambda msg: statuses.append(json.loads(msg.data)), 10)
+        target_pub = self.probe.create_publisher(Float64, '/finger/j4/target_deg', 10)
+        self.spin_until(controller, lambda: controller.motor.get_subscription_count() == 1
+                        and controller.result.get_subscription_count() == 1
+                        and target_pub.get_subscription_count() == 1)
+        self.set_motion(controller)
+        target_pub.publish(Float64(data=30.))
+        self.spin_until(controller, lambda: controller.target_rad is not None)
+
+        now = self.feed(controller, radians(20.), source='optical')
+        controller.parent = (now - LAG - 1_000_000, True)  # quiet parent, no gyro anchor
+        controller.control()
+        self.spin_until(controller, lambda: any(r['state'] == 'blocked' for r in statuses))
+        self.assertEqual(motors, [])
+        self.assertIn('gyro anchor', statuses[-1]['message'])
+
+        # Optical fallback can report pose but cannot start an IMU segment.
+        controller.parent = (time.time_ns() - LAG, False)
+        controller.control()
+        self.assertFalse(controller.driving)
+
+    def test_capture_alignment_and_missing_history(self):
+        controller = self.controller(4, (0., radians(60)))
+        self.set_motion(controller)
+        controller.set_target(40., leased=False)
+        self.stationary(controller, radians(20))
+        controller.control()
+        self.assertTrue(controller.driving)
+        stamp = time.time_ns() - 250_000_000
+        self.feed(controller, radians(27), vision_stamp=stamp)
+        controller.raw_vision = (stamp, radians(12), .04)
+        controller.capture_stamps.append(stamp)
+        controller.angle_history.extend([(stamp - 10_000_000, radians(11)),
+                                         (stamp + 10_000_000, radians(13))])
+        self.assertAlmostEqual(controller.angle_at(stamp), radians(12))
+        controller.control()
+        self.assertTrue(controller.driving)  # current error 15°, at capture 0°
+        controller.angle_history.clear()
+        controller.control()
+        self.assertFalse(controller.driving)
+        self.assertEqual(controller.blocked[1], 'history')
+
+    def test_unstamped_video_cannot_steer_or_extend_imu_segment(self):
+        controller = self.controller(4, (0., radians(60)))
+        self.set_motion(controller)
+        controller.set_target(40., leased=False)
+        self.stationary(controller, radians(10))
+        controller.control()
+        stamp = self.feed(controller, radians(16)) - LAG
+        controller.raw_vision = (stamp, radians(1), .04)
+        controller.control()
+        self.assertTrue(controller.driving)
+        self.feed(controller, radians(21))
+        controller.control()
+        self.assertFalse(controller.driving)
+        self.assertEqual(controller.blocked[1], 'segment')
+        self.stationary(controller, radians(22))
+        controller.control()
+        self.assertTrue(controller.driving)
+        since, start, direction = controller.segment
+        controller.segment = (since - 401_000_000, start, direction)
+        controller.control()
+        self.assertFalse(controller.driving)
+
+    def test_aligned_large_error_still_stops_motion(self):
+        controller = self.controller(4, (0., radians(60)))
+        self.set_motion(controller)
+        controller.set_target(40., leased=False)
+        self.stationary(controller, radians(15))
+        controller.control()
+        stamp = self.feed(controller, radians(17)) - LAG
+        controller.capture_stamps.append(stamp)
+        controller.angle_history.append((stamp, radians(2)))
+        controller.control()
+        self.assertFalse(controller.driving)
+        self.assertEqual(controller.blocked[1], 'disagreement')
 
     def test_pose_routes_one_absolute_group_and_rejects_unconfigured_axis(self):
         controller = PoseController([(-90., 90.), None, (-10., 70.), (0., 45.)])
@@ -489,8 +684,8 @@ class JointControllerTest(unittest.TestCase):
             self.assertEqual(list(message.name), ['J1', 'J2', 'J3', 'J4'])
             self.assertAlmostEqual(message.position[0], radians(10.))
             self.assertTrue(isnan(message.position[1]))
-            self.assertAlmostEqual(message.position[2], radians(30.))
-            self.assertAlmostEqual(message.position[3], radians(20.))
+            self.assertTrue(isnan(message.position[2]))
+            self.assertTrue(isnan(message.position[3]))
             self.assertEqual(stamp_ns(message), command_id)
         self.spin_until(controller, lambda: sum(
             record['state'] == 'accepted' for record in statuses) == 1)

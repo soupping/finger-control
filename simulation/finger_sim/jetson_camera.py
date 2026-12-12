@@ -1,28 +1,14 @@
 """Receive the Jetson GStreamer TCP Matroska stream on the workstation (CLI).
 
-Receiver for the current camera path ``simulation/scripts/stream_jetson.sh``:
-the Jetson publishes H.264-in-Matroska on ``tcpserversink 127.0.0.1:8081``
-(loopback only) and this CLI decodes it through an SSH tunnel with mature
-PyAV.  It deliberately stays a CLI proof-of-path, not a generic camera
-interface: no threading, no latest-frame slot, no control coupling, no
-retry, no preview window (this workstation's OpenCV is headless; watch the
-stream with ffplay).  It proves that BGR uint8 frames (ready
-for later corner detection) arrive over the network, prints frame count /
-size / PTS and saves the last decoded frame as PNG.
+Decodes the H.264-in-Matroska stream from ``simulation/scripts/stream_jetson.sh``
+over an SSH tunnel using PyAV and saves the last decoded BGR frame as PNG.
 
-Run from ``simulation/`` in the project Pixi env::
+Run from ``simulation/``::
 
     pixi run python -m finger_sim.jetson_camera --frames 60 --save /tmp/jetson-last-frame.png
 
-PTS boundary: decoded PTS is Matroska stream time.  The first frame may be
-non-zero (measured 15.023 s when joining a stream that was already
-running); it is neither a camera exposure timestamp nor comparable across
-machines and must not be used as a control-freshness gate.
-
-Exit codes: 0 = exactly ``--frames`` decoded; 2 = connection/stream/decode
-error, EOS before ``--frames`` (including zero frames), or PNG write
-failure; 3 = wall-clock ``--seconds`` exceeded or stream read timeout;
-130 = interrupted.
+Exit codes: 0 = ``--frames`` decoded; 2 = connection/stream/decode/write error;
+3 = timeout exceeded; 130 = interrupted.
 """
 
 from __future__ import annotations

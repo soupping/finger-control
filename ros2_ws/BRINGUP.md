@@ -1,145 +1,60 @@
-# Bench bring-up (real hardware)
+# Bench Bring-Up (Real Hardware)
 
-This page is the real-hardware control path: one camera/vision provider session,
-the ESP32-S3 IMUs and motors over micro-ROS, and the supervised
-`control.launch.py` with four independent joint controllers and one pose
-dispatcher. The simulated bench and its acceptance test are in `README.md`;
-they need no hardware. These commands reproduce the documented setup, not a
-claim that a fresh physical run has passed.
-
-## 1. What runs where
+Real-hardware control uses three parts: a camera/vision provider, the ESP32-S3 micro-ROS agent/firmware, and `control.launch.py` (four `joint_controller` nodes + `pose_controller`).
 
 ```
-camera/vision provider (separate session)          firmware / micro-ROS agent
+camera/vision provider (Terminal A)                firmware / micro-ROS agent
   /finger/camera/image_rect + camera_info            /finger/imu/link1..4
-  /finger/tags                                       /finger/motors/state
-            │                                        /finger/motors/armed,fault
+  /finger/tags                                       /finger/motors/state, armed, fault
             │                                        /finger/stop (service)
             ▼                                                 │
-  control.launch.py                                           │
+  control.launch.py (Terminal B)                              │
     j1_controller … j4_controller  ── /finger/motor/J1..J4 ──┘
       /finger/jN/estimate, /finger/jN/diagnostics, /finger/jN/target_status
     pose_controller
-      /finger/pose/target, /finger/pose/stop, /finger/pose/status,
-      /finger/pose/result (last terminal, transient-local)
-      /finger/pose/setpoint (J1..J4 radians, stamped command ID)
+      /finger/pose/target, /finger/pose/stop, /finger/pose/status, /finger/pose/result
+      /finger/pose/setpoint
 ```
 
-`control.launch.py` starts only the host-side control plane. It does not start
-the camera, AprilTag detector, estimator display, micro-ROS agent or firmware,
-and it applies no ROS remappings. The camera/vision provider runs unchanged in
-a separate session and publishes the existing contract topics.
-
-Each `joint_controller` owns one calibrated estimator, one EKF and one bounded
-feedback controller, and reads only that joint's calibration. The four axes are
-independent: one axis can be read-only while another has checked travel
-enabled. `pose_controller` owns no motor interface; it routes one absolute
-group goal as a stamped `JointState` setpoint to the joint nodes.
-
-## 2. Build the host workspace
-
-The host is Arch with ROS 2 Jazzy in the `finger-ros` container. The container
-uses host networking and bind-mounts the repository at `/ws`.
+## 1. Build & Agent Setup
 
 ```bash
 cd ros2_ws
 docker compose up -d ros agent
-docker exec -it finger-ros bash -lc '/ws/ros2_ws/build.sh'
+ssh -T -o BatchMode=yes -o ConnectTimeout=5 finger-ros '/ws/ros2_ws/build.sh'
 ```
 
-The entrypoint starts no ROS nodes. Use the same `ROS_DOMAIN_ID` (default
-**42**) on the container, micro-ROS agent and firmware. Use the same
-`RMW_IMPLEMENTATION` in every ROS session: the default container value is
-Cyclone DDS, but motor control needs Fast DDS so the firmware's `/finger/stop`
-Trigger receives a reply. The control launch checks this before spawning
-actuating nodes. Read-only estimation has no such requirement, but mixing RMW
-implementations between the camera provider and control session can hide
-topics and services.
-
-The ESP32 does one NTP sync per boot; it does not fake or re-sync time. Keep
-the host on NTP. A drifted ESP32 clock makes samples stale/future and the
-estimators reject them.
-
-## 3. Firmware and micro-ROS agent
-
-The firmware project is `firmware/microros_esp32s3/`; configuration (WiFi,
-agent address, domain, NTP, IMU mapping, motor mapping, direction signs,
-dead-reckoned speed) is in its `include/config.h`. Motor mapping is
-operator-confirmed M4=J1, M1=J2, M3=J3, M2=J4; the remaining values are
-placeholders until measured.
-
-The local machine has no ESP32 toolchain. Use the existing remote build helper
-over SSH/rsync, then fetch and verify the artifacts:
+Use the host's existing `~/.ssh/config` alias `finger-ros` (`root@127.0.0.1:2222`) for commands in the ROS container. The repository is mounted at `/ws`. For an interactive shell use `ssh finger-ros`; for automation use `ssh -T` and bound individual probes with `timeout` on the remote side. For example:
 
 ```bash
-python3 tools/fingerctl.py remote-build \
-  --project firmware/microros_esp32s3
-
-python3 tools/fingerctl.py fetch \
-  --project firmware/microros_esp32s3 \
-  --artifacts-dir artifacts/esp32s3_n16r8
+ssh -T -o BatchMode=yes -o ConnectTimeout=5 finger-ros '
+  export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+  source /ws/ros2_ws/install/setup.bash &&
+  timeout 5 ros2 topic list --no-daemon'
 ```
 
-Override the remote location with `--remote-dir` when the remote checkout is
-elsewhere. `remote-build` syncs and builds over the existing SSH path; `fetch`
-downloads only a successful, checksummed build. Neither command arms a motor
-or flashes a board; flashing and arming remain explicit operator actions.
+Set `ROS_DOMAIN_ID=42` and `RMW_IMPLEMENTATION=rmw_fastrtps_cpp` in all sessions (Fast DDS is required for `/finger/stop` Trigger replies). Keep the host and ESP32 on NTP.
 
-Start the agent:
+`real.launch.py` uses the C++ NAPA detector by default (`detector:=napa`,
+`napa_min_tag_px:=20`, `napa_threads:=4`). Pass `detector:=apriltag` to use the
+previous `apriltag_ros` backend. NAPA publishes the same `/finger/tags`
+contract and preserves the image stamp.
+
+Build/flash firmware if needed:
 
 ```bash
+python3 tools/fingerctl.py remote-build --project firmware/microros_esp32s3
+python3 tools/fingerctl.py fetch --project firmware/microros_esp32s3 --artifacts-dir artifacts/esp32s3_n16r8
 ./agent.sh start
 ./agent.sh status
 ```
 
-Firmware behavior the host relies on:
+## 2. Camera & Vision Provider (Terminal A)
 
-- It boots **disarmed** and never arms itself. `/finger/arm`
-  (`std_msgs/Bool`) with `true` is the explicit arm request; it is refused
-  while the NTP clock is invalid or the fault latch is set. `false` stops and
-  disarms. `/finger/stop` (`std_srvs/Trigger`) stops immediately and drops the
-  arm latch. The host pose node is the only automatic caller: for a validated
-  group goal it publishes one `true` while disarmed, waits for fresh
-  `armed=true` and `fault=false`, then dispatches. Boot, launch startup, host
-  restart and agent reconnect never arm, revive a pending goal or replay an
-  old target.
-- `/finger/motor/J1..J4` are four independent reliable `Float64` channels in
-  absolute motor-model radians. A NaN releases only that axis. Infinities
-  (and doubles that cannot be represented as float) are rejected without
-  changing the axis. Each axis has its own **150 ms receipt watchdog**: missing
-  messages release only that axis and leave the arm latch and other axes
-  untouched. Commands are ignored unless armed.
-- `/finger/motors/state` is a 20 Hz dead-reckoned model, not pose feedback.
-  `/finger/motors/armed` and `/finger/motors/fault` are best-effort state
-  reports. The firmware has no invented degree limits in that model; it follows
-  finite targets, so the host's checked travel is the only software travel
-  bound.
-- `/finger/imu/link1..4` carry Unix stamps in `linkN_imu`. Consumers order by
-  stamp, never by arrival order.
-
-Check the read-only status flags with best-effort QoS:
+USB camera:
 
 ```bash
-ros2 topic echo --once /finger/motors/armed --qos-reliability best_effort
-ros2 topic echo --once /finger/motors/fault --qos-reliability best_effort
-```
-
-Do not arm merely to test the launch. The default control launch is read-only.
-
-## 4. Camera and vision provider (separate session)
-
-Run the existing camera path exactly as before. `control.launch.py` does not
-change it, start it, or remap its topics. The provider must publish:
-
-- `/finger/camera/image_rect` and a matching `/finger/camera/camera_info`
-  (identical `header.stamp`, `camera_optical_frame`);
-- `/finger/tags` (`apriltag_msgs/AprilTagDetectionArray`) from apriltag_ros;
-- whichever IMU topics the firmware/agent already provides.
-
-USB camera with a measured profile for that camera and resolution:
-
-```bash
-docker exec -it finger-ros bash -lc '
+ssh -T -o BatchMode=yes -o ConnectTimeout=5 finger-ros '
   export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
   source /ws/ros2_ws/install/setup.bash
   ros2 launch finger_bringup real.launch.py \
@@ -147,294 +62,88 @@ docker exec -it finger-ros bash -lc '
     intrinsics:=/ws/<measured-usb-camera-profile>.json'
 ```
 
-Existing Jetson camera over the existing SSH tunnel. The
-`--half-resolution` mode keeps the full sensor field of view and halves both
-dimensions on the Jetson:
+Timestamped Jetson camera over SSH (use this path for feedback):
+
+- **Wired Ethernet convention**: Jetson Nano connects directly to the host wired NIC (`enp45s0`) as a DHCP client. The host wired connection (`finger-jetson-direct`) must run in NetworkManager DHCP server mode (`ipv4.method=shared`, `192.168.50.1/24`). If host port `53` is already bound (e.g. by a local DNS/proxy), add `port=0` to `/etc/NetworkManager/dnsmasq-shared.d/no-dns.conf` so `dnsmasq` serves DHCP without binding DNS. Check the assigned IP in `/var/lib/NetworkManager/dnsmasq-enp45s0.leases`.
 
 ```bash
-JETSON_IP=192.168.123.27  # observed; replace with the current LAN address
-scp simulation/scripts/stream_jetson.sh "wyyyz@$JETSON_IP:~/stream_jetson.sh"
-ssh -tt -L 127.0.0.1:18081:127.0.0.1:8081 "wyyyz@$JETSON_IP" \
-  'bash ~/stream_jetson.sh --half-resolution'
+JETSON_IP=<jetson-dhcp-ip>  # e.g. from /var/lib/NetworkManager/dnsmasq-enp45s0.leases
+ssh "wyyyz@$JETSON_IP" 'timedatectl status'
+scp simulation/scripts/stream_jetson_stamped.py "wyyyz@$JETSON_IP:~/stream_jetson_stamped.py"
+ssh -tt -o ExitOnForwardFailure=yes -L 127.0.0.1:18082:127.0.0.1:8082 "wyyyz@$JETSON_IP" 'exec python3 -u ~/stream_jetson_stamped.py'
 
-# Another shell in the host-networked ROS container:
-docker exec -it finger-ros bash -lc '
+# In finger-ros:
+ssh -T -o BatchMode=yes -o ConnectTimeout=5 finger-ros '
   export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
   source /ws/ros2_ws/install/setup.bash
   ros2 launch finger_bringup real.launch.py \
-    source:=jetson-tcp device:=127.0.0.1:18081 fps:=8.0 fusion_lag_s:=0.35 \
+    source:=jetson-stamped device:=127.0.0.1:18082 fps:=6.0 \
     intrinsics:=/ws/ros2_ws/calibration/2026-11-30/camera-jetson-1632x1232.json'
 ```
 
-`intrinsics` must be measured for the actual camera and resolution. The
-tracked `ros2_ws/calibration/2026-11-30/camera-jetson-1632x1232.json` is the
-current measured Jetson profile. If an external provider already publishes the
-rectified pair and AprilTag detections, keep using it; do not add remappings
-to fit this launch. Keep one provider per topic: stop the old one before
-starting another.
+Keep both hosts NTP-synchronized (`timedatectl status`). On this bench the Jetson uses the host's `finger-ntp` service on UDP/123 via USB (`192.168.55.100`) or wired Ethernet (`192.168.50.1`). The sender converts each camera pipeline PTS to Unix time. Per-frame clock exchange corrects the remaining offset; transport RTT above 20 ms is rejected. PTS is not a hardware exposure measurement. AprilTag must preserve the image stamp: do not subtract detection latency again or set `stamp_delay_s`. `angle_at_capture_rad` and `capture_error_rad` in diagnostics indicate a matched IMU history sample.
 
-## 5. Start the supervised control launch
-
-Terminal B, with the same domain and RMW as terminal A:
+To recapture all four mechanical zeros with NAPA, keep the finger stationary and
+the motors disarmed, then run:
 
 ```bash
-docker exec -it finger-ros bash -lc '
+ssh -T -o BatchMode=yes finger-ros 'cd /ws/ros2_ws && \
+  python3 capture_zero_napa.py \
+  --out /ws/simulation/results/physical-motion/napa-zero-$(date -u +%Y%m%dT%H%M%SZ) --apply'
+```
+
+The tool writes the four `zero.json` files and the manifest source metadata,
+and keeps a backup under the new result directory. Restart `control.launch.py`
+afterwards so the controllers load the new zeros.
+
+## 3. Control Launch (Terminal B)
+
+```bash
+ssh -T -o BatchMode=yes -o ConnectTimeout=5 finger-ros '
   export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
   source /ws/ros2_ws/install/setup.bash
   ros2 launch finger_bringup control.launch.py'
 ```
 
-This starts four `joint_controller` processes and one `pose_controller`, all
-with `respawn=True` (2 s delay). The default is read-only. On the calibrated
-bench, `bench_motors:=true` enables the operator-confirmed ranges below.
-A read-only joint creates no `/finger/motor/JN` publisher, and
-`pose_controller` rejects every finite pose entry for it.
+Default is read-only. Pass `bench_motors:=true` to enable the calibrated bench travel ranges (J1: -90..90°, J2: -10..30°, J3: 0..90°, J4: -90..90°), or override individual axes:
 
-Launch arguments:
+```bash
+ros2 launch finger_bringup control.launch.py j2_travel_deg:="-10 30"
+```
 
 | argument | default | meaning |
 |---|---|---|
-| `repo` | `/ws` | repository root inside the container |
-| `ref` | `<repo>/ros2_ws/calibration/2026-11-30` | tracked zero/trial directory |
+| `repo` | `/ws` | repository root inside container |
+| `ref` | `<repo>/ros2_ws/calibration/2026-11-30` | calibration directory |
 | `manifest` | `<repo>/simulation/models/manifest.json` | ordered J1..J4 hinge names |
-| `bench_motors` | `false` | `true`: measured bench travel on all four axes; still requires fresh armed/fault confirmation |
-| `j1_travel_deg` | empty | J1 checked travel as one quoted `"LOW HIGH"` pair |
-| `j2_travel_deg` | empty | J2 checked travel, same form |
-| `j3_travel_deg` | empty | J3 checked travel, same form |
-| `j4_travel_deg` | empty | J4 checked travel, same form |
+| `bench_motors` | `false` | enable bench travel on J1..J4 |
+| `j1_travel_deg` .. `j4_travel_deg` | empty | per-axis `"LOW HIGH"` override |
 
-The travel value is one argument, not two. Read the endpoints you checked by
-hand into shell variables first, then quote the expansion so the space stays
-inside one launch argument. Overrides replace the preset for that axis:
+## 4. Estimate & Pose Control
 
-```bash
-# One axis; the two numbers come from the hand check on this rig.
-read -r J2_LOW J2_HIGH
-ros2 launch finger_bringup control.launch.py \
-  j2_travel_deg:="$J2_LOW $J2_HIGH"
+Each `jN_controller` publishes `/finger/jN/estimate` at 50 Hz (`fused`, `optical`, or `NaN` when unavailable) and `/finger/jN/diagnostics`. The initial stationary tag pair sets the absolute angle. During motion, `fused` tracks the IMU alone (`vision_update=gyro_tracking`); delayed video cannot change the angle or gyro bias. Frames stamped within 1.1 s of the last axis speed above 1°/s are excluded from drift correction. This settling interval covers the observed Jetson delay, not a measured exposure timestamp. After settling, offsets within 5° are left alone; larger offsets require three consistent observations before correction.
 
-# Two axes; J1 and J4 stay read-only.
-read -r J3_LOW J3_HIGH
-read -r J4_LOW J4_HIGH
-ros2 launch finger_bringup control.launch.py \
-  j3_travel_deg:="$J3_LOW $J3_HIGH" \
-  j4_travel_deg:="$J4_LOW $J4_HIGH"
-```
+Feedback requires a fresh gyro and visible tags. Each segment uses IMU feedback and releases at 10° of travel, 400 ms, or the braking threshold, whichever comes first (checked every 50 ms; these are not mechanical limits). During motion only a verified capture stamp permits an angle comparison, against interpolated history at that instant. A discrepancy above 12°, missing history for a stamped frame or vision age above 0.65 s stops driving. Receipt-stamped video is not used for dynamic angle comparison. After release, the controller waits for settling and three distinct consistent tag frames before correcting again. Arrival requires the fused estimate within tolerance (default 2.5°) and the median optical angle within 5° of target. The 20 s goal timeout still applies. Optical-only estimates are display-only.
 
-For every enabled axis the launch passes `--verified-travel-deg LOW HIGH` to
-that joint controller and one `--travel-deg N LOW HIGH` to
-`pose_controller`. Axes not listed are absent from both; pose NaN entries for
-them still release/hold the axis as usual.
-
-Preflight runs before any node is spawned. It checks every required archive
-exists and parses as a JSON object, then fails the whole launch with the
-offending path. It also refuses actuating travel unless
-`RMW_IMPLEMENTATION=rmw_fastrtps_cpp` is set. Fix the path/environment; do not
-bypass the check.
-
-## 6. Calibration sources
-
-The default `ref` is the tracked, versioned bench calibration
-`ros2_ws/calibration/2026-11-30`, not an ignored capture. Its `manifest.json`
-and `README.md` list the source capture path and SHA-256 for every file.
-
-| joint | zero | signed trials |
-|---|---|---|
-| J1 | `<ref>/j1/zero.json` | `<ref>/j1/pulse-fwd.json`, `<ref>/j1/pulse-rev.json` |
-| J2 | `<ref>/j2/zero.json` | `<ref>/j2/pulse-fwd.json`, `<ref>/j2/pulse-rev.json` |
-| J3 | `<ref>/j3/zero.json` | `<ref>/j3/pulse-fwd.json`, `<ref>/j3/pulse-rev.json` |
-| J4 | `<ref>/j4/zero.json` | `<ref>/j4/pulse-fwd.json`, `<ref>/j4/pulse-rev.json`, `<ref>/j4/pulse-big-fwd.json` |
-
-These files establish the camera intrinsics, IMU biases, gravity reference and
-signed hinge axes used by the estimators. They are recorded evidence, not a
-fresh measurement of the rig at this boot, and they do not establish mechanical
-stops.
-
-To use another versioned directory, point `ref` at it:
-
-```bash
-ros2 launch finger_bringup control.launch.py \
-  repo:=/ws ref:=/ws/ros2_ws/calibration/<version>
-```
-
-## 7. Estimate contract and optical fallback
-
-Every `jN_controller` runs a steady 50 Hz timer and always publishes
-`/finger/jN/estimate` (`sensor_msgs/JointState`, one name `JN`):
-
-- `position[0]` is finite when a usable source exists; otherwise it is NaN.
-- `header.stamp` is the real source stamp: the 50 Hz playout target for the
-  fused gyro branch, or the optical frame stamp for an optical-only sample.
-- `velocity[0]` is finite only for the fused branch; optical-only output uses
-  NaN velocity because the archived gyro calibration does not apply while the
-  upstream joint moves.
-- `/finger/jN/diagnostics` carries `estimate_source` and the detailed
-  vision/EKF values. The status identifies `optical only`,
-  `gyro prediction only`, or `no valid estimate`.
-
-Source precedence is deliberate:
-
-1. **fused** — the parent IMU is fresh and quiet, the EKF has a recent optical
-   correction, and the child gyro branch is fresh. Only this branch propagates
-   the archived gyro calibration.
-2. **optical** — when the upstream joint moves (or its IMU is stale), the gyro
-   branch is reset/not propagated, but a recent adjacent-tag observation is
-   still a valid independent hinge angle. The node publishes that optical
-   angle stamped at the camera frame. It remains available while the raw
-   optical frame is at most 0.4 s old (the 0.65 s motion gate minus the 0.25 s
-   playout), so an axis stays observable while its parent moves.
-3. **unavailable** — no fresh gyro chain and no fresh optical frame. The node
-   still publishes at 50 Hz, with NaN position and diagnostics marked stale.
-
-The feedback controller never drives from an unavailable or stale value. It
-also refuses to drive if the fused EKF and raw optical angle disagree by more
-than 12°, or if the optical sample is older than 0.65 s. Those gates are
-separate from the firmware watchdog.
-
-## 8. Pose command
-
-Motion uses one absolute group command, not offsets from the current pose.
-The firmware boots disarmed and never arms itself. Send the group goal while
-disarmed and the pose node validates it first, publishes one `/finger/arm`
-(`std_msgs/Bool`, `true`) once an arm subscriber is matched, and reports
-`arming`; it dispatches only after fresh `armed=true` and `fault=false` status,
-reporting `accepted`. It never arms at boot, after a host restart or after an
-agent reconnect, and a pending goal expires after about 3 s without reviving.
-Start the control launch with `bench_motors:=true`, or with each commanded
-axis's independently checked travel override, so every finite target has a
-calibrated travel bound. Do not guess travel endpoints.
-
-With the control launch running, in an SSH session into the container with the
-workspace sourced and the same domain/RMW, send exactly one absolute goal:
+Send an absolute pose goal (J1..J4 in FWD-positive degrees, `.nan` to skip/release an axis):
 
 ```bash
 ros2 topic pub --once /finger/pose/target \
   std_msgs/msg/Float64MultiArray '{data: [30.0, 0.0, 30.0, 30.0]}'
 ```
 
-The four values are absolute FWD-positive degrees in J1–J4 order, not relative
-offsets. A `publishing #1` line confirms DDS delivery, not acceptance.
-`accepted` means validation passed and the group setpoint was dispatched; a
-completed move is reported only after each requested axis returns `reached`
-with the matching command ID. NaN skips and releases that axis; a finite entry
-is rejected unless that axis has checked travel and the value is inside it.
-The pose node accepts the group once, routes one stamped
-`sensor_msgs/JointState` setpoint on `/finger/pose/setpoint`, and renews it at
-20 Hz while the group is active. Each joint controller takes bounded steps
-from fresh feedback and releases the motor at arrival; it does not hold the
-pose. A later command, including the same angles after drift or a re-arm, is
-evaluated from the newest measured angles.
+When disarmed, `pose_controller` validates the goal, publishes `/finger/arm = true`, waits for `armed=true` & `fault=false`, then dispatches `/finger/pose/setpoint` at 20 Hz. Axes release upon arrival (no PID hold).
 
-Monitor `/finger/pose/status` and `/finger/jN/target_status` JSON to inspect
-`arming`, `accepted`, `released`, `tracking`, `reached`, `interrupted` or
-`rejected` and the per-axis matching `command_id`. Status is for inspection
-only, not a handshake for sequencing further motion; there is no
-motion-sequencing script. Completion requires each requested axis to report
-`reached` with the command ID from the current setpoint stamp.
-
-The pose node keeps the last terminal disposition on `/finger/pose/result`
-(`std_msgs/String`, reliable, transient-local). Only `rejected`, `reached`,
-`interrupted`, `incomplete` and `released` are published there; `arming`,
-`accepted` and `tracking` never replace it. A late subscriber can read the
-outcome after the operation:
+Inspect results and emergency stop:
 
 ```bash
-ros2 topic echo --once /finger/pose/result std_msgs/msg/String \
-  --qos-durability transient_local
+ros2 topic echo --once /finger/pose/result std_msgs/msg/String --qos-durability transient_local
+ros2 topic pub --once /finger/pose/stop std_msgs/msg/Bool '{data: true}'
 ```
 
-The record uses the same base keys as status: `state`, `message`, `target_deg`
-and `results` (J1–J4). A rejected pending arm carries the requested
-`target_deg`: each requested axis has `results[J].state == "not_dispatched"`
-with its contemporaneous `estimate_deg` and `error_deg`, while a NaN axis is
-`"skipped"`. A dispatched result carries the command ID; an `incomplete`
-result marks each remaining axis `"blocked"` and includes its diagnostic
-`reason`. Only a matching command ID counts, and `blocked` never counts as
-`reached`.
+## 5. Troubleshooting
 
-A paused joint reports the change once on `/finger/jN/target_status`:
-`{"joint": "JN", "state": "blocked", "command_id": ..., "message": "...",
-"estimate_deg": ...}` (`estimate_deg` only when known). The next
-`{"state": "resumed"}` clears that reason; updates are sent on change only,
-not periodically. Group status and result keep blocked reasons separate from
-`reached`/`skipped`, and completion still requires every requested axis to
-report `reached` with the matching command ID.
-
-`/finger/pose/state` (`sensor_msgs/JointState`) reports the latest measured
-J1–J4 angles in radians, `NaN` for a stale axis. `/finger/pose/status`
-includes `start_deg` and `delta_deg` only when every requested axis has fresh
-feedback. The control plane exposes that joint list only, and the checked
-physical ranges remain authoritative. `control.launch.py` reads just the
-ordered J1–J4 hinge names from its manifest; the standalone simulator keeps
-its own model in its own launch. Before requesting arm or dispatching, the
-pose node needs a fresh estimated angle for every requested axis; axes skipped
-with NaN do not block the active ones.
-
-Finishing, a move timeout, disarm, fault or lost feedback releases the group
-and never requests firmware STOP. Only an explicit `/finger/pose/stop`
-(`std_msgs/Bool`, `true`) releases all four axes and calls `/finger/stop`; if
-the service is unavailable the release still happens and status says the STOP
-was unconfirmed. A manual STOP or an all-NaN release also drops any pending
-arm request. The firmware's 150 ms per-axis watchdog remains the backstop.
-
-Each enabled joint runs a 20 Hz bounded feedback step and publishes on
-`/finger/motor/JN` (`Float64`, reliable, absolute motor-model radians). It
-publishes only while driving; at arrival or when feedback becomes unusable it
-sends a final NaN release if it had been driving, then stops publishing.
-Stopping publication is not a STOP and does not change the arm latch. Direct
-writes to `/finger/motor/JN` remain an operator escape hatch: NaN releases
-exactly that axis, infinities are rejected, and a missing message stops only
-that axis. Arming, fault and STOP latches stay firmware-owned: the pose node
-requests arm for one validated goal but cannot bypass a fault or STOP.
-
-## 9. Operator sequence and limits
-
-1. Build the workspace and start the agent/firmware. Confirm the firmware is
-   disarmed and `/finger/motors/state` is publishing.
-2. Start the camera/vision provider in terminal A and confirm the camera pair,
-   `/finger/tags` and all four IMU streams.
-3. Start `control.launch.py` with no travel. Confirm four estimates and
-   diagnostics. Keep motor power off or the firmware disarmed.
-4. Verify the path has sufficient clearance on this rig. Use the recorded
-   bench travel with `bench_motors:=true` or pass measured overrides.
-5. Keep `/finger/pose/stop` or the firmware STOP service immediately
-   available. Send one validated group goal; the pose node requests arm once
-   and reports `arming` until fresh armed/fault confirmation, then `accepted`.
-   A rejected or expired goal is not retried: fix the cause and send a new
-   goal.
-
-Limits and stale claims:
-
-- Bench travel in FWD-positive degrees: J1 −90..90, J2 −10..30, J3 0..90,
-  J4 −90..90. These are per-axis software bounds; they do not establish
-  clearance for a combined pose on every setup.
-- The firmware's dead-reckoned model has no invented angle limit. It follows
-  finite targets and applies the per-axis 150 ms watchdog. Mechanical safety
-  therefore depends on checked travel, small targets and STOP.
-- Older notes said the firmware arms itself and that the launch files never
-  publish motor commands. Both are obsolete. The firmware stays disarmed
-  until an explicit arm request; the pose node makes that request once per
-  validated goal, never at boot or reconnect. The control launch can command
-  four independent motor channels when travel is supplied.
-- This repository does not claim that a physical closed-loop run has passed.
-  Calibration files, launch preflight and diagnostics are evidence about the
-  software contract, not a measurement of the current rig.
-
-## 10. Troubleshooting
-
-- **Launch aborts before any node starts:** read the preflight message. It
-  names the missing/unreadable archive. Check the `/ws` bind mount and `repo`.
-- **`RMW_IMPLEMENTATION` refusal:** export `rmw_fastrtps_cpp` in every session
-  or omit all `jN_travel_deg` arguments for read-only estimation.
-- **Node respawns repeatedly:** its calibration schema is wrong for that joint
-  (for example, J2's zero is the separate operator-indicated capture). The
-  respawn is a supervisor, not a substitute for valid archives.
-- **Estimates are NaN / diagnostics say stale:** no fresh optical frame and no
-  fresh parent/child gyro chain. Check the camera pair stamps, `/finger/tags`,
-  `/finger/imu/linkN`, NTP time and whether the parent joint is moving.
-- **Pose is rejected:** the axis has no travel, the value is outside it, the
-  firmware is not armed/fault-free, arm/fault status is stale, another arm
-  request is already pending, or a joint target consumer is missing. A pending
-  goal expires after about 3 s; send a new goal instead of replaying it.
-- **STOP reports unconfirmed:** the Trigger was discovered without a response;
-  use Fast DDS consistently and verify the service call.
+- **Launch aborts in preflight**: Check the missing calibration JSON path or set `RMW_IMPLEMENTATION=rmw_fastrtps_cpp` when enabling motor travel.
+- **Estimates are NaN / stale**: Check camera stamps, `/finger/tags`, `/finger/imu/linkN`, NTP sync, or whether the parent joint is moving.
+- **Pose rejected**: Axis has no travel enabled, target out of bounds, firmware faulted/disarmed timeout (~3 s), or stale feedback.
+- **STOP unconfirmed**: Ensure `RMW_IMPLEMENTATION=rmw_fastrtps_cpp` is set in all ROS sessions.
