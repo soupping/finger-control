@@ -1237,14 +1237,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self._btn_scrcpy.setChecked(ok)
             self._video_view.set_status(msg, ok)
 
-        # Start workers
+        # Start workers (parent=None so QThread destructor never aborts if shutdown is slow)
         self._cam_worker = CameraWorker(
             source=args.source,
             model_path=args.model,
             scene_path=args.scene,
             hand_filter=args.hand,
             rotate_deg=self._rotate_deg,
-            parent=self,
         )
         self._cam_worker.frame_ready.connect(self._on_camera_frame)
         self._cam_worker.status_changed.connect(self._on_camera_status)
@@ -1257,7 +1256,6 @@ class MainWindow(QtWidgets.QMainWindow):
             rmw=args.rmw,
             state_topic=args.imu_topic,
             diag_topic=args.diag_topic,
-            parent=self,
         )
         self._imu_worker.state_ready.connect(self._on_imu_state)
         self._imu_worker.diag_ready.connect(self._on_imu_diag)
@@ -1632,9 +1630,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._render_timer.stop()
         self._cam_worker.stop()
         self._imu_worker.stop()
-        self._cam_worker.wait(2500)
-        self._imu_worker.wait(2500)
+        # Stop scrcpy first so a blocking capture.read() on /dev/video2 unblocks promptly.
         self._scrcpy.stop()
+        self._cam_worker.wait(5000)
+        self._imu_worker.wait(5000)
         self._mujoco_view.close_renderer()
         super().closeEvent(event)
 
