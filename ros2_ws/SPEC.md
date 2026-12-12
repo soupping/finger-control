@@ -8,6 +8,32 @@ All nodes run in `finger-ros` (ROS 2 Jazzy, host networking). Messages use Unix 
 
 `camera_optical_frame` is the rectified camera optical frame.
 
+## IMU Chain (`imu_chain`, Default Feedback)
+
+`imu_chain` (package `finger_joints`) is the default real-hardware feedback source. It needs only
+`/finger/imu/link1..4`; no camera, tags, or capture stamps are used.
+
+```bash
+imu_chain --ref <calibration-dir> --manifest <manifest.json> --imu-mount <imu-mount.json>
+```
+
+| topic | type | QoS | contract |
+|---|---|---|---|
+| `/finger/imu_chain/state` | `sensor_msgs/JointState` | reliable, depth 5 | 50 Hz; `name` = `['J1','J2','J3','J4']`; `position` in rad relative to the mechanical-zero reference, FWD positive; `velocity` in rad/s; `NaN` = unavailable; `header.stamp` = Unix-ns time of the synchronized sample |
+| `/finger/imu_chain/diagnostics` | `diagnostic_msgs/DiagnosticArray` | — | separate chain health/status |
+
+`--ref` is the calibration directory (`calibration/2026-11-30`), `--manifest` supplies the CAD
+chain, and `--imu-mount` supplies each link's `R_body_sensor`. The node assumes a fixed `base`,
+requires a stationary startup, and loses confidence when a hinge axis is nearly parallel
+to gravity. The archived pulse axes and static accelerometer vectors refine nominal mounts.
+Initialization uses the stored zero, not a reset at the current pose. Below a gravity lever
+of 0.25 the axis cannot initialize; after initialization it propagates by gyro instead.
+The planner consumes this synchronized vector and converts bench-positive angles to the
+opposite CAD sign for `/finger/controller/joints` and the MuJoCo view. Motion targets
+remain bench-positive. A missing link and all downstream joints are reported as `NaN`;
+the upstream joints can still initialize independently, but no incomplete whole-finger pose
+is published by the planner. The estimator never arms or enables a motor.
+
 ## Camera & Detections
 
 | topic | type | QoS | contract |
@@ -38,9 +64,9 @@ All nodes run in `finger-ros` (ROS 2 Jazzy, host networking). Messages use Unix 
 At least one marker must be on `base`. Offline zero-reference captures convert via:
 `T_body_marker = inverse(T_base_body(q_zero)) @ T_base_baseTag @ T_baseTag_marker`.
 
-## Joint Estimator (`joint_estimator`)
+## Joint Estimator (`joint_estimator`, CAD Display)
 
-Inputs: `/finger/tags`, `camera_info`, `manifest`, `marker_layout`, `/finger/imu/link1..4`, `imu_mount`.
+Used by `sim.launch.py` and `real.launch.py estimator:=true`; the control plane does not run it. Inputs: `/finger/tags`, `camera_info`, `manifest`, `marker_layout`, `/finger/imu/link1..4`, `imu_mount`.
 Output: `/finger/joints` (`sensor_msgs/JointState`, `J1..J4` in rad, frame `base`).
 
 1. Full-chain reprojection of visible marker corners with `soft_l1` loss, seeded from previous solution.
@@ -62,6 +88,16 @@ Output: `/finger/joints` (`sensor_msgs/JointState`, `J1..J4` in rad, frame `base
 
 - `/finger/controller/joints` (`joint_view`): applies `/finger/joints` to a simplified kinematics-only MuJoCo model for `robot_state_publisher` / visualization, preserving input headers.
 - `/finger/sim/ground_truth` (`hardware_sim`): MuJoCo truth at 50 Hz (`qpos`, `qvel`) for verification only.
+
+## Control Launch
+
+`control.launch.py` defaults to `feedback:=imu`: it starts `imu_chain` and every
+`joint_controller` with `--imu-chain`, so the controllers consume only
+`/finger/imu_chain/state` (plus motor state and pose/direct targets) and publish the same
+per-axis `/finger/jN/estimate`, `/finger/jN/diagnostics`, and `/finger/jN/target_status` topics.
+`feedback:=vision` starts the legacy controllers that subscribe to tags, camera info, capture
+stamps, and individual IMUs. Both modes keep `pose_controller` and the optional `pose_planner`,
+and both keep motor output opt-in (`bench_motors:=true` or per-axis `jN_travel_deg`).
 
 ## Commands
 

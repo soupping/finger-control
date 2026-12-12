@@ -6,13 +6,16 @@ import unittest
 
 import numpy as np
 import rclpy
+from diagnostic_msgs.msg import DiagnosticArray
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, Float64, Float64MultiArray, String
 from std_srvs.srv import Trigger
 
-from finger_joints.joint_controller import LAG, POSE_LEASE, JointController, stamp_ns
+from finger_joints.joint_controller import (
+    CHAIN_SETTLE_NS, CHAIN_STALE_NS, LAG, POSE_LEASE, JointController,
+    inertial_calibration, parser, stamp_ns)
 from finger_joints.pose_controller import PoseController
 
 
@@ -28,12 +31,15 @@ class JointControllerTest(unittest.TestCase):
             self.probe.create_publisher(JointState, f'/finger/j{joint}/estimate', 5)
             for joint in range(1, 5)]
 
-    def controller(self, joint, travel, sign=1.):
-        cal = SimpleNamespace(joint=joint, imu_links=tuple(range(max(1, joint - 1), joint + 1)),
-                              axis=np.array([0., 1., 0.]), child_bias=np.zeros(3),
-                              parent_bias=np.zeros(3), parent_gravity=np.array([1., 0., 0.]),
-                              forward_motor_sign=sign, motor_sign=sign)
-        node = JointController(cal, travel)
+    def controller(self, joint, travel, sign=1., *, imu_chain=False):
+        if imu_chain:
+            cal = SimpleNamespace(joint=joint, motor_sign=sign)
+        else:
+            cal = SimpleNamespace(joint=joint, imu_links=tuple(range(max(1, joint - 1), joint + 1)),
+                                  axis=np.array([0., 1., 0.]), child_bias=np.zeros(3),
+                                  parent_bias=np.zeros(3), parent_gravity=np.array([1., 0., 0.]),
+                                  forward_motor_sign=sign, motor_sign=sign)
+        node = JointController(cal, travel, imu_chain=imu_chain)
         if travel is not None:
             for timer in node.timers:
                 timer.cancel()
@@ -129,6 +135,19 @@ class JointControllerTest(unittest.TestCase):
         stamp = now - LAG
         controller.ekf.last_motion = stamp - controller.ekf.SETTLE_NS - 300_000_000
         controller.rest_frames.extend((stamp - dt, angle) for dt in (200_000_000, 100_000_000, 0))
+
+    def publish_chain(self, controller, publisher, angles, rates=None, stamp=None):
+        message = JointState(name=['J1', 'J2', 'J3', 'J4'], position=list(angles),
+                             velocity=[0.] * 4 if rates is None else list(rates))
+        stamp = time.time_ns() if stamp is None else stamp
+        message.header.stamp.sec, message.header.stamp.nanosec = divmod(stamp, 1_000_000_000)
+        publisher.publish(message)
+        controller.state.append((stamp, time.time_ns(), (0., 0., 0., 0.)))
+        self.spin_for(controller, .05)
+        return stamp
+
+    def settled_chain(self, controller):
+        controller.chain_rest_since = controller.chain[0] - CHAIN_SETTLE_NS - 1
 
     def wait_state(self, controller, statuses, state, start=0, timeout=1.5):
         self.spin_until(controller, lambda: any(
@@ -818,3 +837,236 @@ class JointControllerTest(unittest.TestCase):
         time.sleep(POSE_LEASE + .05)
         controller.control()
         self.assertIsNone(controller.target_rad)
+
+    def test_inertial_mode_uses_only_chain_state_and_reports_imu_chain_source(self):
+        estimates, diagnostics = [], []
+        self.probe.create_subscription(JointState, '/finger/j3/estimate', estimates.append, 20)
+        self.probe.create_subscription(DiagnosticArray, '/finger/j3/diagnostics',
+                                       diagnostics.append, 20)
+        controller = self.controller(3, None, imu_chain=True)
+        publisher = self.probe.create_publisher(JointState, '/finger/imu_chain/state', 5)
+        self.spin_until(controller, lambda: publisher.get_subscription_count() == 1
+                        and controller.count_subscribers('/finger/imu_chain/state') == 1)
+        for topic in ('/finger/imu/link2', '/finger/imu/link3',
+                      '/finger/camera/camera_info', '/finger/camera/capture_stamp',
+                      '/finger/tags'):
+            self.assertEqual(controller.count_subscribers(topic), 0)
+
+        stamp = time.time_ns() - 10_000_000
+        self.publish_chain(controller, publisher, [0., 0., radians(7.), 0.],
+                           [0., 0., radians(.4), 0.], stamp)
+        self.spin_until(controller, lambda: any(
+            abs(message.position[0] - radians(7.)) < 1e-9
+            and abs(message.velocity[0] - radians(.4)) < 1e-9 and stamp_ns(message) == stamp
+            for message in estimates))
+        self.spin_until(controller, lambda: any(
+            any(value.key == 'estimate_source' and value.value == 'imu_chain'
+                for value in status.values)
+            for message in diagnostics for status in message.status))
+
+        self.publish_chain(controller, publisher, [0., 0., float('nan'), 0.],
+                           [0., 0., float('nan'), 0.])
+        self.spin_until(controller, lambda: isnan(estimates[-1].position[0])
+                        and isnan(estimates[-1].velocity[0]))
+
+    def test_inertial_drive_waits_for_settled_rest_and_keeps_segment_and_travel_gates(self):
+        controller = self.controller(3, (0., radians(98)), sign=-1., imu_chain=True)
+        motors, statuses = [], []
+        self.probe.create_subscription(
+            Float64, '/finger/motor/J3', lambda msg: motors.append(msg.data), 10)
+        self.probe.create_subscription(
+            String, '/finger/j3/target_status',
+            lambda msg: statuses.append(json.loads(msg.data)), 10)
+        publisher = self.probe.create_publisher(JointState, '/finger/imu_chain/state', 5)
+        self.spin_until(controller, lambda: publisher.get_subscription_count() == 1
+                        and controller.motor.get_subscription_count() == 1
+                        and controller.result.get_subscription_count() == 1)
+        self.set_motion(controller)
+        controller.set_target(15., leased=False)
+
+        # A single low-rate sample is not a settled interval, even at rest.
+        self.publish_chain(controller, publisher, [0., 0., radians(7.), 0.])
+        controller.control()
+        self.assertEqual(motors, [])
+        self.assertEqual(controller.blocked[1], 'settling')
+
+        self.settled_chain(controller)
+        controller.control()
+        self.spin_until(controller, lambda: bool(motors))
+        self.assertEqual(motors[-1], -1.)  # FWD motion with J3's negative motor sign
+        self.assertTrue(controller.driving)
+
+        # The angle segment bound still releases with a large remaining error.
+        self.publish_chain(controller, publisher, [0., 0., radians(18.), 0.])
+        controller.control()
+        self.assertFalse(controller.driving)
+        self.assertEqual(controller.blocked[1], 'segment')
+        self.spin_until(controller, lambda: motors and isnan(motors[-1]))
+        self.assertIsNotNone(controller.target_rad)
+
+        # Resume only after a fresh settled interval, then trip the travel bound.
+        self.publish_chain(controller, publisher, [0., 0., radians(18.), 0.])
+        controller.control()
+        self.assertEqual(controller.blocked[1], 'settling')
+        self.settled_chain(controller)
+        controller.control()
+        self.spin_until(controller, lambda: len(motors) >= 3)
+        self.assertEqual(motors[-1], 1.)  # reverse to 15 degrees
+        self.assertTrue(controller.driving)
+
+        self.publish_chain(controller, publisher, [0., 0., radians(-.1), 0.])
+        controller.control()
+        self.assertFalse(controller.driving)
+        self.assertEqual(controller.blocked[1], 'travel_margin')
+
+    def test_inertial_arrival_needs_low_rate_after_release(self):
+        controller = self.controller(4, (0., radians(45)), imu_chain=True)
+        motors, statuses = [], []
+        self.probe.create_subscription(
+            Float64, '/finger/motor/J4', lambda msg: motors.append(msg.data), 10)
+        self.probe.create_subscription(
+            String, '/finger/j4/target_status',
+            lambda msg: statuses.append(json.loads(msg.data)), 10)
+        publisher = self.probe.create_publisher(JointState, '/finger/imu_chain/state', 5)
+        self.spin_until(controller, lambda: publisher.get_subscription_count() == 1
+                        and controller.motor.get_subscription_count() == 1
+                        and controller.result.get_subscription_count() == 1)
+        self.set_motion(controller)
+        controller.set_target(30., leased=False)
+
+        self.publish_chain(controller, publisher, [0., 0., 0., radians(20.)])
+        self.settled_chain(controller)
+        controller.control()
+        self.spin_until(controller, lambda: bool(motors))
+        self.assertEqual(motors[-1], 1.)
+
+        # Reaching tolerance while still moving releases without claiming arrival.
+        self.publish_chain(controller, publisher, [0., 0., 0., radians(30.)],
+                           [0., 0., 0., radians(20.)])
+        controller.control()
+        self.assertFalse(controller.driving)
+        self.spin_until(controller, lambda: motors and isnan(motors[-1]))
+        self.assertIsNotNone(controller.target_rad)
+        self.assertNotIn('reached', [record['state'] for record in statuses])
+
+        # A fresh low-rate sample alone is not enough; the interval must elapse.
+        released = len(motors)
+        self.publish_chain(controller, publisher, [0., 0., 0., radians(30.)])
+        controller.control()
+        self.assertEqual(controller.blocked[1], 'settling')
+        self.assertEqual(len(motors), released)
+        self.assertNotIn('reached', [record['state'] for record in statuses])
+
+        self.settled_chain(controller)
+        controller.control()
+        self.assertIsNone(controller.target_rad)
+        self.spin_until(controller, lambda: any(
+            record['state'] == 'reached' for record in statuses))
+        self.assertEqual(len(motors), released)
+
+    def test_inertial_coasting_does_not_restart_before_settling(self):
+        controller = self.controller(4, (0., radians(45)), imu_chain=True)
+        motors = []
+        self.probe.create_subscription(
+            Float64, '/finger/motor/J4', lambda msg: motors.append(msg.data), 10)
+        publisher = self.probe.create_publisher(JointState, '/finger/imu_chain/state', 5)
+        self.spin_until(controller, lambda: publisher.get_subscription_count() == 1
+                        and controller.motor.get_subscription_count() == 1)
+        self.set_motion(controller)
+        controller.set_target(30., leased=False)
+
+        self.publish_chain(controller, publisher, [0., 0., 0., radians(20.)])
+        self.settled_chain(controller)
+        controller.control()
+        self.spin_until(controller, lambda: bool(motors))
+        self.assertTrue(controller.driving)
+
+        self.publish_chain(controller, publisher, [0., 0., 0., radians(34.)],
+                           [0., 0., 0., radians(10.)])
+        controller.control()
+        self.assertFalse(controller.driving)
+        self.spin_until(controller, lambda: motors and isnan(motors[-1]))
+        released = len(motors)
+
+        for _ in range(3):
+            controller.control()
+            rclpy.spin_once(controller, timeout_sec=.01)
+            rclpy.spin_once(self.probe, timeout_sec=.01)
+        self.assertEqual(len(motors), released)
+        self.assertFalse(controller.driving)
+
+        self.publish_chain(controller, publisher, [0., 0., 0., radians(34.)])
+        controller.control()
+        self.assertEqual(len(motors), released)
+        self.assertEqual(controller.blocked[1], 'settling')
+
+        self.settled_chain(controller)
+        controller.control()
+        self.spin_until(controller, lambda: len(motors) > released)
+        self.assertEqual(motors[-1], -1.)  # 34 -> 30 is reverse
+
+    def test_inertial_stale_nan_and_fault_release(self):
+        controller = self.controller(1, (0., radians(94)), imu_chain=True)
+        motors, statuses = [], []
+        self.probe.create_subscription(
+            Float64, '/finger/motor/J1', lambda msg: motors.append(msg.data), 10)
+        self.probe.create_subscription(
+            String, '/finger/j1/target_status',
+            lambda msg: statuses.append(json.loads(msg.data)), 10)
+        publisher = self.probe.create_publisher(JointState, '/finger/imu_chain/state', 5)
+        self.spin_until(controller, lambda: publisher.get_subscription_count() == 1
+                        and controller.motor.get_subscription_count() == 1
+                        and controller.result.get_subscription_count() == 1)
+        self.set_motion(controller)
+        controller.set_target(30., leased=False)
+
+        self.publish_chain(controller, publisher, [radians(10.), 0., 0., 0.])
+        self.settled_chain(controller)
+        controller.control()
+        self.spin_until(controller, lambda: bool(motors))
+        self.assertTrue(controller.driving)
+
+        controller.chain = (time.time_ns() - CHAIN_STALE_NS - 1, radians(10.), 0.)
+        controller.control()
+        self.assertFalse(controller.driving)
+        self.spin_until(controller, lambda: motors and isnan(motors[-1]))
+        self.assertEqual(controller.blocked[1], 'chain_stale')
+        self.assertIsNotNone(controller.target_rad)
+
+        self.publish_chain(controller, publisher, [float('nan'), 0., 0., 0.])
+        controller.control()
+        self.assertFalse(controller.driving)
+        self.assertEqual(controller.blocked[1], 'chain_nan')
+        self.assertIsNotNone(controller.target_rad)
+
+        self.publish_chain(controller, publisher, [radians(10.), 0., 0., 0.])
+        self.settled_chain(controller)
+        controller.control()
+        self.spin_until(controller, lambda: len(motors) >= 3)
+        self.assertTrue(controller.driving)
+
+        mark = len(statuses)
+        self.armed_pub.publish(Bool(data=True))
+        self.fault_pub.publish(Bool(data=True))
+        self.spin_until(controller, lambda: not controller.motion_enabled()
+                        and any(record['state'] == 'held' for record in statuses[mark:])
+                        and motors and isnan(motors[-1]))
+        self.assertIsNone(controller.target_rad)
+        self.assertFalse(controller.driving)
+
+    def test_inertial_calibration_reads_only_zero_motor_sign(self):
+        self.assertEqual(inertial_calibration({}, 1).motor_sign, -1)
+        self.assertEqual(inertial_calibration({}, 2).motor_sign, -1)
+        self.assertEqual(inertial_calibration({}, 3).motor_sign, 1)
+        self.assertEqual(inertial_calibration({}, 4).motor_sign, 1)
+        self.assertEqual(inertial_calibration({'motor_sign': 1}, 1).motor_sign, 1)
+        self.assertEqual(inertial_calibration({'motor_sign': -1}, 4).motor_sign, -1)
+        with self.assertRaises(ValueError):
+            inertial_calibration({'motor_sign': 0}, 3)
+
+    def test_cli_imu_chain_is_opt_in_and_needs_no_trials(self):
+        args = parser().parse_args(['--zero', 'zero.json'])
+        self.assertFalse(args.imu_chain)
+        self.assertIsNone(args.trial)
+        args = parser().parse_args(['--zero', 'zero.json', '--imu-chain'])
+        self.assertTrue(args.imu_chain)

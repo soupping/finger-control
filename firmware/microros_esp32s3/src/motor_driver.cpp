@@ -66,7 +66,7 @@ void Tb6612Driver::drive(uint8_t motor, int8_t dir) {
   digitalWrite(cfg::PINS[motor - 1].in2, in2 ? HIGH : LOW);
   active_[motor - 1] = true;
   update_stby();
-  ledcWrite(pwm_channel(motor), cfg::PWM_DUTY);
+  ledcWrite(pwm_channel(motor), cfg::PWM_DUTY_OF_MOTOR[motor - 1]);
 }
 
 void Tb6612Driver::coast(uint8_t motor) {

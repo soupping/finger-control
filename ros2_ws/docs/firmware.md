@@ -38,7 +38,7 @@ cd firmware/microros_esp32s3 && pio run -e esp32s3_n16r8
 
 | name | type | direction | notes |
 |---|---|---|---|
-| `/finger/imu/link1..4` | `sensor_msgs/Imu` | out | 100 Hz, best effort, `linkN_imu`, Unix stamps |
+| `/finger/imu/link1..4` | `sensor_msgs/Imu` | out | 50 Hz per link (dual 400 kHz I2C, no TCA, on-board 2 g anomaly bus reset), best effort, `linkN_imu`, Unix stamps |
 | `/finger/motors/state` | `sensor_msgs/JointState` | out | 20 Hz, best effort, dead-reckoned model (`J1..J4` rad) |
 | `/finger/motors/armed` | `std_msgs/Bool` | out | best effort, arm latch |
 | `/finger/motors/fault` | `std_msgs/Bool` | out | best effort, fault latch |

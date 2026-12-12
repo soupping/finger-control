@@ -3,6 +3,9 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
 #include <cmath>
 #include <cstring>
@@ -47,7 +50,7 @@ constexpr char kStopService[] = "/finger/stop";
 constexpr uint8_t kJointCount = 4;
 constexpr char kJointName[kJointCount][3] = {"J1", "J2", "J3", "J4"};
 
-// /finger/imu/status: four CH0..CH3 rows of [state,address,who,sequence].
+// /finger/imu/status: four link1..link4 rows of [state,address,who,sequence].
 constexpr uint8_t kImuStatusFields = 4;
 constexpr size_t kImuStatusCount =
     static_cast<size_t>(cfg::IMU_COUNT) * kImuStatusFields;
@@ -120,6 +123,10 @@ bool g_have_executor = false;
 Tb6612Driver g_driver;
 JointServo g_servo;
 MotorCommand g_applied[4];
+SemaphoreHandle_t g_motor_mutex = nullptr;
+constexpr uint32_t kMotorTaskPeriodMs = 10;  // 100 Hz motor watchdog / output
+constexpr uint32_t kMotorTaskStackBytes = 3072;
+constexpr UBaseType_t kMotorTaskPriority = 3;  // above IMU (2) and micro-ROS (1)
 
 // --------------------------------------------------------------- timing
 int64_t g_next_pub_us = 0;
@@ -168,8 +175,8 @@ void stampMessage(builtin_interfaces__msg__Time& stamp, int64_t unix_us) {
 }
 
 // Push the servo's per-joint commands into the TB6612 outputs (write only on
-// change, so the loop stays cheap).
-void applyMotorCommands() {
+// change, so the loop stays cheap). Caller holds g_motor_mutex.
+void applyMotorCommandsLocked() {
   for (uint8_t j = 0; j < 4; ++j) {
     const MotorCommand& want = g_servo.motor(j);
     const MotorCommand& have = g_applied[j];
@@ -181,6 +188,21 @@ void applyMotorCommands() {
       g_driver.coast(motor);
     }
     g_applied[j] = want;
+  }
+}
+
+void motorTaskEntry(void* arg) {
+  (void)arg;
+  const TickType_t period = pdMS_TO_TICKS(kMotorTaskPeriodMs);
+  TickType_t last_wake = xTaskGetTickCount();
+  for (;;) {
+    if (g_motor_mutex != nullptr &&
+        xSemaphoreTake(g_motor_mutex, portMAX_DELAY) == pdTRUE) {
+      g_servo.tick(millis());
+      applyMotorCommandsLocked();
+      xSemaphoreGive(g_motor_mutex);
+    }
+    vTaskDelayUntil(&last_wake, period);
   }
 }
 
@@ -211,7 +233,7 @@ void initMessages() {
   setString(&g_stop_resp.message, "");
 
   // /finger/imu/status: fixed 4x4 uint32 payload, no Header (diagnostics only).
-  setString(&g_imu_status_dim[0].label, "channel");
+  setString(&g_imu_status_dim[0].label, "link");
   g_imu_status_dim[0].size = cfg::IMU_COUNT;
   g_imu_status_dim[0].stride = kImuStatusFields;
   setString(&g_imu_status_dim[1].label, "field");
@@ -231,8 +253,7 @@ void publishImu() {
   const int64_t now_us = esp_timer_get_time();
   for (uint8_t link = 0; link < 4; ++link) {
     ImuSnapshot snap;
-    const uint8_t channel = cfg::IMU_CHANNEL_OF_LINK[link];
-    g_imu.snapshot(channel, snap);
+    g_imu.snapshot(link, snap);
     if (!snap.valid ||
         now_us - snap.t_us > static_cast<int64_t>(cfg::IMU_PUBLISH_MAX_AGE_US)) {
       continue;  // never publish stale or failed samples
@@ -270,8 +291,12 @@ void publishMotorState() {
   const int64_t now_us = board_clock::nowUnixUs();
   if (now_us <= 0) return;  // cannot stamp without a synced clock
   stampMessage(g_state_msg.header.stamp, now_us);
-  for (uint8_t j = 0; j < kJointCount; ++j) {
-    g_state_position[j] = g_servo.position(j);
+  if (g_motor_mutex != nullptr &&
+      xSemaphoreTake(g_motor_mutex, portMAX_DELAY) == pdTRUE) {
+    for (uint8_t j = 0; j < kJointCount; ++j) {
+      g_state_position[j] = g_servo.position(j);
+    }
+    xSemaphoreGive(g_motor_mutex);
   }
   const rcl_ret_t published = rcl_publish(&g_state_pub, &g_state_msg, NULL);
   (void)published;
@@ -280,8 +305,14 @@ void publishMotorState() {
 // /finger/motors/armed + /finger/motors/fault: publish on change and once per
 // MOTORS_STATUS_PERIOD_MS so a late subscriber still learns the state.
 void publishArmStatus(uint32_t now_ms) {
-  const bool armed = g_servo.armed();
-  const bool fault = g_servo.fault();
+  bool armed = false;
+  bool fault = false;
+  if (g_motor_mutex != nullptr &&
+      xSemaphoreTake(g_motor_mutex, portMAX_DELAY) == pdTRUE) {
+    armed = g_servo.armed();
+    fault = g_servo.fault();
+    xSemaphoreGive(g_motor_mutex);
+  }
   if (g_status_published && armed == g_last_armed && fault == g_last_fault &&
       now_ms - g_last_status_ms < cfg::MOTORS_STATUS_PERIOD_MS) {
     return;
@@ -298,14 +329,14 @@ void publishArmStatus(uint32_t now_ms) {
   (void)fault_ret;
 }
 
-// /finger/imu/status: per-channel acquisition diagnostics, ~1 Hz, no clock
-// dependency (no Header; this is not measurement data). Rows are CH0..CH3.
+// /finger/imu/status: per-link acquisition diagnostics, ~1 Hz, no clock
+// dependency (no Header; this is not measurement data). Rows are link1..link4.
 void publishImuStatus(uint32_t now_ms) {
   if (static_cast<int32_t>(now_ms - g_next_imu_status_ms) < 0) return;
   g_next_imu_status_ms = now_ms + cfg::IMU_STATUS_PERIOD_MS;
-  for (uint8_t ch = 0; ch < cfg::IMU_COUNT; ++ch) {
-    const auto diag = g_imu.diagnostic(ch);
-    uint32_t* const row = &g_imu_status_data[ch * kImuStatusFields];
+  for (uint8_t link = 0; link < cfg::IMU_COUNT; ++link) {
+    const auto diag = g_imu.diagnostic(link);
+    uint32_t* const row = &g_imu_status_data[link * kImuStatusFields];
     row[0] = static_cast<uint32_t>(diag.state);
     row[1] = static_cast<uint32_t>(diag.address);
     row[2] = static_cast<uint32_t>(diag.who);
@@ -341,9 +372,14 @@ const char* commandResultText(CommandResult result) {
 template <uint8_t J>
 void onMotorTarget(const void* msgin) {
   const auto* msg = static_cast<const std_msgs__msg__Float64*>(msgin);
-  const CommandResult result = g_servo.commandOne(J, msg->data, millis());
-  // A NaN release must reach the driver now, not after the next loop pass.
-  applyMotorCommands();
+  CommandResult result = CommandResult::kRejectedDisarmed;
+  if (g_motor_mutex != nullptr &&
+      xSemaphoreTake(g_motor_mutex, portMAX_DELAY) == pdTRUE) {
+    result = g_servo.commandOne(J, msg->data, millis());
+    // A NaN release must reach the driver now, not after the next tick.
+    applyMotorCommandsLocked();
+    xSemaphoreGive(g_motor_mutex);
+  }
   if (result == CommandResult::kApplied) return;
   ++g_motor_log_count;
   const uint32_t now_ms = millis();
@@ -371,8 +407,12 @@ rclc_subscription_callback_t motorCallback(uint8_t j) {
 void onStop(const void* request, void* response) {
   (void)request;
   auto* res = static_cast<std_srvs__srv__Trigger_Response*>(response);
-  g_servo.stopAll(millis());
-  applyMotorCommands();
+  if (g_motor_mutex != nullptr &&
+      xSemaphoreTake(g_motor_mutex, portMAX_DELAY) == pdTRUE) {
+    g_servo.stopAll(millis());
+    applyMotorCommandsLocked();
+    xSemaphoreGive(g_motor_mutex);
+  }
   res->success = true;
   setString(&res->message, "stopped");
   Serial.println("service /finger/stop: motors stopped, disarmed");
@@ -388,8 +428,14 @@ void onArmCommand(const void* msgin) {
           "topic /finger/arm: refused (clock invalid: no NTP sync yet)");
       return;
     }
-    const bool was_armed = g_servo.armed();
-    const bool ok = g_servo.arm(millis());
+    bool was_armed = false;
+    bool ok = false;
+    if (g_motor_mutex != nullptr &&
+        xSemaphoreTake(g_motor_mutex, portMAX_DELAY) == pdTRUE) {
+      was_armed = g_servo.armed();
+      ok = g_servo.arm(millis());
+      xSemaphoreGive(g_motor_mutex);
+    }
     if (ok) {
       Serial.println(was_armed
                          ? "topic /finger/arm: already armed, motion unchanged"
@@ -400,8 +446,12 @@ void onArmCommand(const void* msgin) {
     }
     return;
   }
-  g_servo.stopAll(millis());
-  applyMotorCommands();
+  if (g_motor_mutex != nullptr &&
+      xSemaphoreTake(g_motor_mutex, portMAX_DELAY) == pdTRUE) {
+    g_servo.stopAll(millis());
+    applyMotorCommandsLocked();
+    xSemaphoreGive(g_motor_mutex);
+  }
   Serial.println("topic /finger/arm: false, motors stopped and disarmed");
 }
 
@@ -606,8 +656,12 @@ bool createEntities() {
 
 void disconnect(const char* reason) {
   const uint32_t now_ms = millis();
-  g_servo.stopAll(now_ms);
-  applyMotorCommands();
+  if (g_motor_mutex != nullptr &&
+      xSemaphoreTake(g_motor_mutex, portMAX_DELAY) == pdTRUE) {
+    g_servo.stopAll(now_ms);
+    applyMotorCommandsLocked();
+    xSemaphoreGive(g_motor_mutex);
+  }
   teardownEntities();
   g_last_ping_ms = now_ms;
   g_last_ping_ok_ms = now_ms;
@@ -671,7 +725,12 @@ void serviceConnected(uint32_t now_ms) {
   }
   if (now_ms - g_last_ping_ms >= cfg::AGENT_PING_PERIOD_MS) {
     g_last_ping_ms = now_ms;
-    const bool armed = g_servo.armed();
+    bool armed = false;
+    if (g_motor_mutex != nullptr &&
+        xSemaphoreTake(g_motor_mutex, portMAX_DELAY) == pdTRUE) {
+      armed = g_servo.armed();
+      xSemaphoreGive(g_motor_mutex);
+    }
     // A missed probe is not a missed motor command. Keep the session during
     // brief jitter; the independent receipt watchdogs govern actuation.
     const int ping_timeout_ms =
@@ -741,6 +800,7 @@ void setup() {
   // Safety first: both STBY low, IN low, PWM 0 before anything else runs.
   g_driver.begin();
   g_servo.begin(millis());
+  g_motor_mutex = xSemaphoreCreateMutex();
 
   Serial.begin(cfg::SERIAL_BAUD);
   Serial.printf(
@@ -748,7 +808,15 @@ void setup() {
       cfg::NODE_NAME, static_cast<unsigned>(cfg::ROS_DOMAIN_ID), cfg::AGENT_IP,
       cfg::AGENT_PORT);
 
-  // I2C/TCA acquisition on core 0, independent of the micro-ROS link.
+  // Dedicated FreeRTOS motor watchdog/driver task (core 1, prio 3, 100 Hz).
+  if (g_motor_mutex == nullptr ||
+      xTaskCreatePinnedToCore(motorTaskEntry, "motor_ctrl",
+                              kMotorTaskStackBytes, nullptr,
+                              kMotorTaskPriority, nullptr, 1) != pdPASS) {
+    Serial.println("motor_ctrl: FreeRTOS task failed to start");
+  }
+
+  // Dual hardware I2C acquisition task (core 1, prio 2, 50 Hz).
   if (!g_imu.startTask()) {
     Serial.println("IMU: acquisition task failed to start; IMU topics stay silent");
   }
@@ -761,7 +829,10 @@ void setup() {
     g_network_configured = configureAgentTransport();
   }
   if (g_network_configured) {
+    // Let the four IMUs finish their initial soft-reset before WiFi RF startup.
+    delay(650);
     (void)WiFi.mode(WIFI_STA);
+    (void)WiFi.setTxPower(WIFI_POWER_15dBm);  // reduce 3.3V peak rail droop
     (void)WiFi.setSleep(false);  // keep UDP latency low
     (void)WiFi.begin(cfg::WIFI_SSID, cfg::WIFI_PASSWORD);
   } else {
@@ -777,10 +848,6 @@ void setup() {
 
 void loop() {
   const uint32_t now_ms = millis();
-  // Watchdog, setpoint slew, dead-reckoned position model, motor commands.
-  g_servo.tick(now_ms);
-  applyMotorCommands();
-
   // NTP runs independently of the agent link: WiFi is enough to sync.
   if (board_clock::poll(now_ms)) {
     Serial.printf("NTP synced: clock valid, offset frozen (unix %lld us)\n",

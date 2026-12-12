@@ -11,6 +11,7 @@ from pathlib import Path
 import signal
 import sys
 import time
+from types import SimpleNamespace
 
 from apriltag_msgs.msg import AprilTagDetectionArray
 from builtin_interfaces.msg import Time
@@ -42,6 +43,11 @@ SEGMENT_NS = 400_000_000
 SEGMENT_ANGLE = radians(10)
 COAST_S = .12  # J4 travelled ~4 degrees after release at ~33 deg/s.
 NAN = float("nan")
+CHAIN_TOPIC = "/finger/imu_chain/state"
+CHAIN_FUTURE_NS = 50_000_000
+CHAIN_STALE_NS = 120_000_000
+CHAIN_REST_RATE = radians(1)
+CHAIN_SETTLE_NS = 300_000_000
 
 GATE_MESSAGES = {
     "motor_state": "motor state is stale or missing",
@@ -57,6 +63,8 @@ GATE_MESSAGES = {
     "travel_margin": "no verified travel margin remains",
     "settling": "waiting for motion to settle before confirming arrival",
     "gyro_unanchored": "optical-only estimate has no gyro anchor; refusing to drive",
+    "chain_stale": "inertial chain state is stale or missing",
+    "chain_nan": "inertial chain state is unavailable for this axis",
 }
 
 
@@ -64,12 +72,24 @@ def stamp_ns(msg):
     return msg.header.stamp.sec * NS + msg.header.stamp.nanosec
 
 
+def inertial_calibration(zero, joint):
+    """Motor polarity from a zero reference, without camera or pulse data."""
+    if joint not in (1, 2, 3, 4):
+        raise ValueError("joint must be J1, J2, J3 or J4")
+    default = -1 if joint in (1, 2) else 1
+    sign = zero.get("motor_sign", default)
+    if sign not in (-1, 1):
+        raise ValueError(f"J{joint} motor_sign must be -1 or +1")
+    return SimpleNamespace(joint=joint, motor_sign=sign)
+
+
 class JointController(Node):
-    def __init__(self, cal, travel, tolerance=TOLERANCE):
+    def __init__(self, cal, travel, tolerance=TOLERANCE, imu_chain=False):
         self.joint = cal.joint
         self.tolerance = tolerance
         self.name = f"J{self.joint}"
         super().__init__(f"j{self.joint}_controller")
+        self.imu_chain = imu_chain
         self.travel = travel
         self.target_rad = None
         self.pose_deadline = None
@@ -83,7 +103,9 @@ class JointController(Node):
         self.blocked = None  # (command_id, gate) of the active goal's motion block
         self.next_clock_check = 0.
         self.cal = cal
-        self.ekf = HingeEKF(float(cal.axis @ cal.child_bias))
+        self.ekf = None if imu_chain else HingeEKF(float(cal.axis @ cal.child_bias))
+        self.chain = None
+        self.chain_rest_since = None
         self.offset = None
         self.sequence = 0
         self.events = []
@@ -107,14 +129,17 @@ class JointController(Node):
                       if self.travel is not None else None)
         self.create_subscription(Float64, topic + "/target_deg", self.on_target, 10)
         self.create_subscription(JointState, "/finger/pose/setpoint", self.on_pose_target, 1)
-        for i in self.cal.imu_links:
-            self.create_subscription(Imu, f"/finger/imu/link{i}",
-                                     lambda msg, i=i: self.on_imu(i, msg), qos_profile_sensor_data)
-        self.create_subscription(CameraInfo, "/finger/camera/camera_info", self.on_info,
-                                 qos_profile_sensor_data)
-        self.create_subscription(Time, "/finger/camera/capture_stamp", self.on_capture_stamp, 5)
-        self.create_subscription(AprilTagDetectionArray, "/finger/tags", self.on_tags,
-                                 qos_profile_sensor_data)
+        if imu_chain:
+            self.create_subscription(JointState, CHAIN_TOPIC, self.on_chain_state, 5)
+        else:
+            for i in self.cal.imu_links:
+                self.create_subscription(Imu, f"/finger/imu/link{i}",
+                                         lambda msg, i=i: self.on_imu(i, msg), qos_profile_sensor_data)
+            self.create_subscription(CameraInfo, "/finger/camera/camera_info", self.on_info,
+                                     qos_profile_sensor_data)
+            self.create_subscription(Time, "/finger/camera/capture_stamp", self.on_capture_stamp, 5)
+            self.create_subscription(AprilTagDetectionArray, "/finger/tags", self.on_tags,
+                                     qos_profile_sensor_data)
         self.create_subscription(JointState, MOTORS + "/state", self.on_state, qos_profile_sensor_data)
         if self.motor is not None:
             for key in ("armed", "fault"):
@@ -131,6 +156,26 @@ class JointController(Node):
         if (0 < stamp and msg.name == JOINTS and len(msg.position) == 4
                 and all(map(isfinite, msg.position)) and (not self.state or stamp > self.state[-1][0])):
             self.state.append((stamp, now, tuple(msg.position)))
+
+    def on_chain_state(self, msg):
+        """Keep this axis from the synchronized inertial chain sample."""
+        if (msg.name != JOINTS or len(msg.position) != len(JOINTS)
+                or len(msg.velocity) != len(JOINTS)):
+            return
+        stamp = stamp_ns(msg)
+        now = time.time_ns()
+        if not 0 < stamp <= now + .05 * NS:
+            return
+        if self.chain is not None and stamp <= self.chain[0]:
+            return
+        previous = None if self.chain is None else self.chain[0]
+        angle, rate = msg.position[self.joint - 1], msg.velocity[self.joint - 1]
+        self.chain = (stamp, angle, rate)
+        if not (isfinite(angle) and isfinite(rate) and abs(rate) <= CHAIN_REST_RATE):
+            self.chain_rest_since = None
+        elif (previous is None or stamp - previous > CHAIN_STALE_NS
+              or self.chain_rest_since is None):
+            self.chain_rest_since = stamp
 
     def on_target(self, msg):
         if (self.pose_deadline is not None and self.pose_deadline > time.monotonic()
@@ -329,6 +374,9 @@ class JointController(Node):
                 self.rest_frames.append((stamp, angle))
 
     def tick(self):
+        if self.imu_chain:
+            self.publish_chain()
+            return
         target = time.time_ns() - LAG
         if target < self.processed:
             self.offset = self.raw_vision = self.parent = None
@@ -407,6 +455,60 @@ class JointController(Node):
         if target - self.last_diagnostic >= NS // 8:
             self.publish_diagnostics(target)
             self.last_diagnostic = target
+
+    def chain_settled(self, stamp):
+        return (self.chain_rest_since is not None
+                and stamp >= self.chain_rest_since
+                and stamp - self.chain_rest_since >= CHAIN_SETTLE_NS)
+
+    def publish_chain(self):
+        now = time.time_ns()
+        sample = self.chain
+        fresh = (sample is not None
+                 and -CHAIN_FUTURE_NS <= now - sample[0] <= CHAIN_STALE_NS)
+        stamp = now if sample is None else sample[0]
+        angle = sample[1] if fresh and isfinite(sample[1]) else NAN
+        rate = sample[2] if fresh and isfinite(sample[2]) else NAN
+        self.feedback = (stamp, angle, rate, "imu_chain")
+        msg = JointState(name=[self.name], position=[angle], velocity=[rate])
+        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, NS)
+        msg.header.frame_id = "base"
+        self.out.publish(msg)
+        if now - self.last_diagnostic >= NS // 8:
+            self.publish_chain_diagnostics(now, fresh)
+            self.last_diagnostic = now
+
+    def publish_chain_diagnostics(self, now, fresh):
+        sample = self.chain
+        status = DiagnosticStatus(name=f"finger/{self.name} imu chain", hardware_id=self.name)
+        status.level = DiagnosticStatus.OK
+        status.message = "imu chain"
+        if sample is None:
+            status.level = DiagnosticStatus.STALE
+            status.message = "no inertial chain state"
+        elif not fresh:
+            status.level = DiagnosticStatus.STALE
+            status.message = "inertial chain state is stale"
+        elif not (isfinite(sample[1]) and isfinite(sample[2])):
+            status.level = DiagnosticStatus.STALE
+            status.message = "inertial chain state is unavailable"
+        elif not self.chain_settled(sample[0]):
+            status.level = DiagnosticStatus.WARN
+            status.message = "waiting for a low-rate settled interval"
+        values = {
+            "estimate_source": "imu_chain",
+            "estimate_rad": sample[1] if sample and isfinite(sample[1]) else None,
+            "rate_rad_s": sample[2] if sample and isfinite(sample[2]) else None,
+            "chain_stamp_ns": None if sample is None else sample[0],
+            "chain_age_s": None if sample is None else (now - sample[0]) / NS,
+            "settled": None if sample is None else self.chain_settled(sample[0]),
+            "driving": self.driving,
+        }
+        status.values = [KeyValue(key=key, value=str(value))
+                         for key, value in values.items() if value is not None]
+        msg = DiagnosticArray(status=[status])
+        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(now, NS)
+        self.diagnostics.publish(msg)
 
     def reset_gyro(self):
         was_tracking = self.ekf.t is not None
@@ -522,8 +624,58 @@ class JointController(Node):
             self.motor.publish(Float64(data=NAN))
             self.driving = False
             self.segment = None
-            self.ekf.last_motion = time.time_ns()
-            self.rest_frames.clear()
+            if self.imu_chain:
+                self.chain_rest_since = None
+            else:
+                self.ekf.last_motion = time.time_ns()
+                self.rest_frames.clear()
+
+    def chain_control(self, now_ns):
+        """Drive one axis from the synchronized inertial chain sample."""
+        sample = self.chain
+        if (sample is None
+                or not -CHAIN_FUTURE_NS <= now_ns - sample[0] <= CHAIN_STALE_NS):
+            self.chain_rest_since = None
+            self.release()
+            self.note_gate("chain_stale")
+            return
+        stamp, angle, rate = sample
+        estimate = angle if isfinite(angle) else None
+
+        def block(reason, detail=None):
+            self.release()
+            self.note_gate(reason, detail, estimate=estimate)
+
+        if estimate is None or not isfinite(rate):
+            self.chain_rest_since = None
+            return block("chain_nan")
+        error = self.target_rad - angle
+        lo, hi = self.travel
+        if self.driving:
+            since, start, direction = self.segment
+            if (direction > 0 and angle > hi) or (direction < 0 and angle < lo):
+                return block("travel_margin")
+            braking = max(self.tolerance, max(0., direction * rate) * COAST_S)
+            if (now_ns - since >= SEGMENT_NS or abs(wrap(angle - start)) >= SEGMENT_ANGLE
+                    or direction * error <= braking):
+                return block("segment")
+        else:
+            if not self.chain_settled(stamp):
+                return block("settling")
+            if abs(error) <= self.tolerance:
+                command_id = self.active_id()
+                target = degrees(self.target_rad)
+                self.target_rad = self.pose_deadline = self.blocked = None
+                self.status("reached", target, command_id=command_id, estimate=angle)
+                return
+            margin = hi - angle if error > 0 else angle - lo
+            if margin <= 0:
+                return block("travel_margin")
+            direction = copysign(1., error)
+            self.segment = (now_ns, angle, direction)
+            self.driving = True
+        self.note_gate(None, estimate=angle)
+        self.motor.publish(Float64(data=self.cal.motor_sign * direction))
 
     def control(self):
         """Apply a bounded model step towards the measured error; release at arrival."""
@@ -543,6 +695,9 @@ class JointController(Node):
             self.release()
             self.note_gate("motor_state",
                            estimate=None if self.feedback is None else self.feedback[1])
+            return
+        if self.imu_chain:
+            self.chain_control(now_ns)
             return
         if self.feedback is None:
             self.release()
@@ -580,7 +735,7 @@ class JointController(Node):
                 delta = abs(wrap(historical - vision[1]))
                 if delta > radians(12):
                     return block("disagreement", f"{degrees(delta):.1f} deg at capture")
-            if not lo <= angle <= hi:
+            if (direction > 0 and angle > hi) or (direction < 0 and angle < lo):
                 return block("travel_margin")
             braking = max(self.tolerance, max(0., direction * rate) * COAST_S)
             if (now_ns - since >= SEGMENT_NS or abs(wrap(angle - start)) >= SEGMENT_ANGLE
@@ -624,23 +779,36 @@ class JointController(Node):
         self.motor.publish(Float64(data=cmd))
 
     def run(self):
-        self.get_logger().info(
-            "one-shot per-joint feedback; publish /finger/%s/target_deg (degrees, FWD positive)"
-            % self.name.lower() if self.travel is not None else
-            "read-only; verified travel not configured")
+        if self.travel is None:
+            message = "read-only; verified travel not configured"
+        elif self.imu_chain:
+            message = ("inertial chain feedback; publish /finger/%s/target_deg (degrees, FWD positive)"
+                       % self.name.lower())
+        else:
+            message = ("one-shot per-joint feedback; publish /finger/%s/target_deg (degrees, FWD positive)"
+                       % self.name.lower())
+        self.get_logger().info(message)
         while rclpy.ok():
             rclpy.spin_once(self, timeout_sec=.1)
 
 
-def main():
+def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--zero", type=Path, required=True, help="archived zero-reference.json")
     p.add_argument("--joint", type=int, choices=(1, 2, 3, 4), default=4)
-    p.add_argument("--trial", type=Path, action="append", required=True, help="signed pulse record; repeat")
+    p.add_argument("--trial", type=Path, action="append",
+                   help="signed pulse record; repeat (not read with --imu-chain)")
+    p.add_argument("--imu-chain", action="store_true",
+                   help="drive from /finger/imu_chain/state without cameras, tags or link IMUs")
     p.add_argument("--verified-travel-deg", type=float, nargs=2, metavar=("LOW", "HIGH"),
                    help="independently checked free travel; omitted means read-only")
     p.add_argument("--tolerance-deg", type=float, default=degrees(TOLERANCE),
                    help="settled target tolerance (default 2.5)")
+    return p
+
+
+def main():
+    p = parser()
     args = p.parse_args(remove_ros_args(args=sys.argv)[1:])
     travel = args.verified_travel_deg
     tolerance = radians(args.tolerance_deg)
@@ -652,7 +820,12 @@ def main():
         if not (-170 < travel[0] <= 0 <= travel[1] < 170 and travel[0] < travel[1]):
             p.error("verified travel must be a finite increasing interval containing mechanical zero")
     load = lambda path: json.loads(path.read_text())
-    cal = Calibration(load(args.zero), [load(path) for path in args.trial], args.joint)
+    if args.imu_chain:
+        cal = inertial_calibration(load(args.zero), args.joint)
+    else:
+        if not args.trial:
+            p.error("--trial is required unless --imu-chain is given")
+        cal = Calibration(load(args.zero), [load(path) for path in args.trial], args.joint)
 
     def interrupt(signum, frame):
         raise KeyboardInterrupt
@@ -660,7 +833,8 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-    node = JointController(cal, tuple(map(radians, travel)) if travel is not None else None, tolerance)
+    node = JointController(cal, tuple(map(radians, travel)) if travel is not None else None,
+                           tolerance, imu_chain=args.imu_chain)
     try:
         node.run()
     except KeyboardInterrupt:

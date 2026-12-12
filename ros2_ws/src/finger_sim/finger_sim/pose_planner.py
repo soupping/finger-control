@@ -52,6 +52,7 @@ class PosePlanner(Node):
             "manifest", "/ws/simulation/models/manifest.json")
         self.declare_parameter("mode", "headless")  # headless | image | window
         self.declare_parameter("rate_hz", 15.0)
+        self.declare_parameter("imu_chain", False)
         self.declare_parameter("width", 960)
         self.declare_parameter("height", 720)
         p = lambda name: self.get_parameter(name).value
@@ -106,10 +107,14 @@ class PosePlanner(Node):
             String, "/finger/pose/plan/status", 10)
         self.joint_pub = self.create_publisher(
             JointState, "/finger/controller/joints", 10)
-        for name in NAMES:
-            self.create_subscription(
-                JointState, f"/finger/{name.lower()}/estimate",
-                lambda msg, name=name: self.on_estimate(name, msg), 5)
+        self.imu_chain = bool(p("imu_chain"))
+        if self.imu_chain:
+            self.create_subscription(JointState, "/finger/imu_chain/state", self.on_chain, 5)
+        else:
+            for name in NAMES:
+                self.create_subscription(
+                    JointState, f"/finger/{name.lower()}/estimate",
+                    lambda msg, name=name: self.on_estimate(name, msg), 5)
         self.create_subscription(
             Float64MultiArray, "/finger/pose/plan", self.on_plan, 10)
         self.create_subscription(
@@ -124,6 +129,24 @@ class PosePlanner(Node):
             "/finger/pose/home")
 
     # ------------------------------------------------------------- estimates
+    def on_chain(self, msg):
+        # One synchronized snapshot: never combine a moving parent with an
+        # older child. Invalid samples invalidate the planner immediately.
+        if msg.name != NAMES or len(msg.position) != 4:
+            return
+        if not all(map(isfinite, msg.position)):
+            self.estimates.clear()
+            return
+        stamp = msg.header.stamp.sec * NS + msg.header.stamp.nanosec
+        if self.estimates and stamp < self.estimates[NAMES[0]][0]:
+            return
+        for i, (name, q) in enumerate(zip(NAMES, msg.position)):
+            self.estimates[name] = (stamp, q)
+            self.data.qpos[self.qadr[i]] = -q  # bench FWD is negative CAD rotation
+        mujoco.mj_forward(self.model, self.data)
+        if self.viewer is not None and self.viewer.is_running():
+            self.viewer.sync()
+
     def on_estimate(self, name, msg):
         if len(msg.name) != 1 or msg.name[0] != name or len(msg.position) != 1:
             return
@@ -149,7 +172,7 @@ class PosePlanner(Node):
         values = []
         for name in NAMES:
             row = self.estimates.get(name)
-            if row is None or not (0 <= now - row[0] <= ESTIMATE_AGE_NS):
+            if row is None or not (-50_000_000 <= now - row[0] <= ESTIMATE_AGE_NS):
                 return None
             values.append(row[1])
         return values
@@ -163,7 +186,8 @@ class PosePlanner(Node):
         if values is None:
             return
         latest = max(row[0] for row in self.estimates.values())
-        msg = JointState(name=list(NAMES), position=list(values))
+        model_angles = [-q for q in values] if self.imu_chain else values
+        msg = JointState(name=list(NAMES), position=model_angles)
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(latest, NS)
         msg.header.frame_id = "base"
         self.joint_pub.publish(msg)

@@ -1,13 +1,13 @@
 # micro-ROS firmware for the finger (ESP32-S3 N16R8)
 
-Standalone PlatformIO project: publishes four MPU6050 IMUs behind a TCA9548A over micro-ROS (WiFi UDP) and drives four TB6612-controlled joints with independent absolute model targets.
+Standalone PlatformIO project: publishes four MPU6050/6500 IMUs over two hardware I2C buses (`Wire` GPIO8/9 and `Wire1` GPIO6/7, 400 kHz, 50 Hz serial polling, no TCA9548A) via micro-ROS (WiFi UDP) and drives four TB6612-controlled joints with independent absolute model targets.
 
 ## Topics and Services
 
 | entity | type | notes |
 |---|---|---|
-| `/finger/imu/link1` … `/finger/imu/link4` | `sensor_msgs/msg/Imu` | 100 Hz, best effort; `frame_id` `link1_imu`…`link4_imu`; `orientation_covariance[0] = -1`; stamped with acquisition time (`offset + esp_timer_get_time()`); suppressed before NTP sync |
-| `/finger/imu/status` | `std_msgs/msg/UInt32MultiArray` | ~1 Hz, best effort, depth 1; 16-element `data` (`CH0..CH3` × `[state, address, who, sequence]`), published even before NTP sync |
+| `/finger/imu/link1` … `/finger/imu/link4` | `sensor_msgs/msg/Imu` | 50 Hz per link (dual 400 kHz I2C, 100 kHz init), best effort; `frame_id` `link1_imu`…`link4_imu`; `orientation_covariance[0] = -1`; stamped with acquisition time (`offset + esp_timer_get_time()`); suppressed before NTP sync; on-board `ImuGuard` drops out-of-band spikes and resets the affected I2C bus + sensors after two consecutive ≥ 2 g / ≤ 0.25 g anomalies |
+| `/finger/imu/status` | `std_msgs/msg/UInt32MultiArray` | ~1 Hz, best effort, depth 1; 16-element `data` (`link1..link4` × `[state, address, who, sequence]`), published even before NTP sync |
 | `/finger/motor/J1` … `/finger/motor/J4` | `std_msgs/msg/Float64` | reliable, depth 1; absolute target in motor-model radians (`M4=J1, M1=J2, M3=J3, M2=J4`); `NaN` releases that axis; `±Inf` / out-of-range rejected |
 | `/finger/motors/state` | `sensor_msgs/msg/JointState` | 20 Hz, best effort, depth 1; `J1..J4` dead-reckoned model positions [rad]; suppressed before NTP sync |
 | `/finger/motors/armed` | `std_msgs/msg/Bool` | best effort, depth 1; arm latch, published on change and at 1 Hz |
@@ -17,7 +17,7 @@ Standalone PlatformIO project: publishes four MPU6050 IMUs behind a TCA9548A ove
 
 Node name: `finger_esp32`, `ROS_DOMAIN_ID=42`.
 
-`/finger/imu/status` `state` codes: `0` ok, `1` waiting, `2` mux error, `3` no ACK, `4` dual ACK, `5` WHO_AM_I read error, `6` wrong WHO_AM_I, `7` config error, `8` sample read error.
+`/finger/imu/status` `state` codes: `0` ok, `1` waiting, `2` bus init error, `3` no ACK, `4` reserved, `5` WHO_AM_I read error, `6` wrong WHO_AM_I, `7` config error, `8` sample read error, `9` accel norm anomaly.
 
 ### Time Base & Watchdog
 

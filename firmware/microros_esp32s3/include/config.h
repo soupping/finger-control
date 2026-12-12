@@ -1,6 +1,7 @@
 #pragma once
 // Micro-ROS firmware configuration for ESP32-S3-DevKitC-1 N16R8.
-// Hardware: 2x TB6612FNG (M1..M4), TCA9548A at 0x70 + 4x MPU6050 (CH0..CH3), UART0 console at 115200.
+// Hardware: 2x TB6612FNG (M1..M4), 2x hardware I2C (Wire GPIO8/9, Wire1 GPIO6/7)
+// with 4x MPU6050/6500 (0x68/0x69), UART0 console at 115200.
 
 #include <cstddef>
 #include <cstdint>
@@ -47,7 +48,7 @@ constexpr uint32_t NTP_RETRY_MS = 30000;
 constexpr char NODE_NAME[] = "finger_esp32";
 constexpr size_t ROS_DOMAIN_ID = 42;
 constexpr uint32_t IMU_PUBLISH_HZ = 100;
-constexpr uint32_t IMU_PUBLISH_MAX_AGE_US = 30000;
+constexpr uint32_t IMU_PUBLISH_MAX_AGE_US = 45000;
 constexpr uint32_t IMU_STATUS_PERIOD_MS = 1000;
 constexpr uint32_t AGENT_PING_PERIOD_MS = 1000;
 constexpr int AGENT_PING_TIMEOUT_MS = 50;
@@ -80,7 +81,10 @@ constexpr uint8_t CHIP_OF[NUM_MOTORS] = {0, 0, 1, 1};
 // Swap IN1/IN2 per motor if the wiring drives a motor backwards.
 constexpr bool INVERT_DIRECTION[NUM_MOTORS] = {false, false, false, false};
 
-constexpr uint8_t PWM_DUTY = 90;        // PLACEHOLDER: 0..255, start low
+constexpr uint8_t PWM_DUTY = 90;        // default 0..255
+// Per-motor PWM duty (M1=J2, M2=J4, M3=J3, M4=J1); M3 needs higher torque to
+// overcome gravity and the stiff heat-shrink sleeve behind J4.
+constexpr uint8_t PWM_DUTY_OF_MOTOR[NUM_MOTORS] = {90, 90, 165, 90};
 constexpr uint32_t PWM_FREQ_HZ = 20000;  // above the audible range
 constexpr uint8_t PWM_RES_BITS = 8;      // duty units: 0..255
 
@@ -100,17 +104,20 @@ constexpr uint32_t MOTOR_LOG_PERIOD_MS = 1000;
 
 // ------------------------------------------------------------------- IMUs
 constexpr uint8_t IMU_COUNT = 4;
-constexpr int IMU_SDA_PIN = 8;
-constexpr int IMU_SCL_PIN = 9;
-constexpr int IMU_RESET_PIN = 10;
-constexpr uint8_t IMU_MUX_ADDR = 0x70;
-constexpr uint32_t IMU_I2C_HZ = 100000;  // proven bench bus rate
+// Two independent hardware I2C buses; each carries 0x68 and 0x69.
+constexpr int IMU_SDA_PIN[2] = {8, 6};
+constexpr int IMU_SCL_PIN[2] = {9, 7};
+constexpr uint32_t IMU_I2C_HZ = 400000;
 constexpr uint16_t IMU_I2C_TIMEOUT_MS = 20;
-// One full sweep (four channels) per publishing period.
-constexpr uint32_t IMU_SWEEP_PERIOD_MS = 10;
+// One complete four-IMU sweep takes ~1.8 ms at 400 kHz.
+constexpr uint32_t IMU_SWEEP_PERIOD_MS = 20;
+constexpr uint32_t IMU_INIT_HZ = 100000;
 
-// TCA9548A channel for linkN (index link-1): link1<-CH3, link2<-CH2, link3<-CH1, link4<-CH0.
-constexpr uint8_t IMU_CHANNEL_OF_LINK[4] = {3, 2, 1, 0};
+// Physical mapping preserved from the old TCA channels:
+// link4<-CH0 (bus0 0x68), link3<-CH1 (bus0 0x69),
+// link2<-CH2 (bus1 0x68), link1<-CH3 (bus1 0x69).
+constexpr uint8_t IMU_BUS_OF_LINK[4] = {1, 1, 0, 0};
+constexpr uint8_t IMU_ADDR_OF_LINK[4] = {0x69, 0x68, 0x69, 0x68};
 
 // Rotation from raw MPU axes to published linkN_imu frame (row major).
 constexpr float IMU_MOUNT_ROT[4][3][3] = {
@@ -124,9 +131,11 @@ constexpr float IMU_MOUNT_ROT[4][3][3] = {
 constexpr char IMU_FRAME_ID[4][12] = {"link1_imu", "link2_imu", "link3_imu",
                                       "link4_imu"};
 
-// Fixed sensor configuration: +/-4 g, +/-500 dps, DLPF 44 Hz, divider 9
-// (100 Hz internal output rate). The conversion factors below are only valid for
-// these ranges; update the register writes in src/imu_array.cpp with them.
+// Fixed sensor configuration: +/-4 g, +/-500 dps, DLPF 44 Hz, divider 19
+// (50 Hz internal output rate, matching IMU_SWEEP_PERIOD_MS = 20 ms).
+// The conversion factors below are only valid for these ranges; update the
+// register writes in src/imu_array.cpp with them.
+constexpr uint8_t IMU_SMPLRT_DIV = 19;
 constexpr float IMU_ACCEL_RANGE_G = 4.0f;
 constexpr float IMU_GYRO_RANGE_DPS = 500.0f;
 constexpr float IMU_G_MPS2 = 9.80665f;

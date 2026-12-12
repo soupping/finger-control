@@ -93,7 +93,7 @@ class PoseController(Node):
     def measured_joints(self):
         now = time.time_ns()
         return [row if (row := self.estimates.get(name)) is not None
-                and 0 <= now - row[0] <= ESTIMATE_AGE_NS else None for name in NAMES]
+                and -50_000_000 <= now - row[0] <= ESTIMATE_AGE_NS else None for name in NAMES]
 
     def publish_state(self):
         rows = self.measured_joints()
