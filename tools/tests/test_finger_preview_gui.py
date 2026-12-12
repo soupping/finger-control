@@ -10,6 +10,7 @@ from finger_preview_gui import (
     draw_hand_skeleton,
     imu_bench_to_cad_rad,
     parse_imu_relay_line,
+    rotate_frame,
 )
 from finger_selection import HandObservation, SelectionFrame
 
@@ -22,6 +23,29 @@ class TestFingerPreviewGuiHelpers(unittest.TestCase):
         self.assertAlmostEqual(cad[1], 0.1)
         self.assertIsNone(cad[2])
         self.assertIsNone(cad[3])
+
+    def test_imu_bench_to_cad_rad_with_offsets_and_signs(self):
+        vals = [0.1, -0.2, 0.3, 0.4]
+        offsets = [0.0, 0.0, 0.0, math.radians(62.0)]
+        signs = [-1, 1, -1, -1]
+        cad = imu_bench_to_cad_rad(vals, cad_offset_rad=offsets, signs=signs)
+        self.assertAlmostEqual(cad[0], -0.1)
+        self.assertAlmostEqual(cad[1], -0.2)
+        self.assertAlmostEqual(cad[2], -0.3)
+        self.assertAlmostEqual(cad[3], math.radians(62.0) - 0.4)
+
+    def test_rotate_frame_dimensions_and_orientation(self):
+        img = np.zeros((72, 128, 3), dtype=np.uint8)
+        img[0:10, 0:20] = (10, 20, 30)  # top-left marker
+        r0 = rotate_frame(cv2, img, 0)
+        self.assertEqual(r0.shape, (72, 128, 3))
+        r90 = rotate_frame(cv2, img, 90)
+        self.assertEqual(r90.shape, (128, 72, 3))
+        self.assertTrue(np.array_equal(r90[0, 71], (10, 20, 30)))
+        r180 = rotate_frame(cv2, img, 180)
+        self.assertEqual(r180.shape, (72, 128, 3))
+        r270 = rotate_frame(cv2, img, 270)
+        self.assertEqual(r270.shape, (128, 72, 3))
 
     def test_parse_imu_relay_line(self):
         self.assertIsNone(parse_imu_relay_line(""))

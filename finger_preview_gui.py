@@ -37,6 +37,9 @@ DEFAULT_SCENE = ROOT_DIR / "simulation" / "scene_config.json"
 
 JOINT_NAMES = ("J1", "J2", "J3", "J4")
 JOINT_DESC = ("J1 MCP屈伸", "J2 横扫外展", "J3 PIP屈伸", "J4 DIP屈伸")
+DEFAULT_CAD_ZERO_DEG = (0.0, 0.0, 0.0, 62.0)
+DEFAULT_CAD_SIGNS = (-1, -1, -1, -1)
+CONFIG_PATH = Path.home() / ".config" / "finger-control" / "preview_gui.json"
 
 # Canonical MediaPipe 21-landmark hand skeleton edges grouped by anatomical region.
 PALM_CONNECTIONS = ((0, 1), (0, 5), (0, 17), (5, 9), (9, 13), (13, 17))
@@ -91,18 +94,39 @@ CAMERA_PRESETS: dict[str, dict[str, object]] = {
 
 # ---------------------------------------------------------------- pure helpers
 
-def imu_bench_to_cad_rad(imu_rad: list[float | None] | tuple[float | None, ...]) -> list[float | None]:
+def imu_bench_to_cad_rad(
+    imu_rad: list[float | None] | tuple[float | None, ...],
+    cad_offset_rad: list[float] | tuple[float, ...] | None = None,
+    signs: list[int] | tuple[int, ...] | None = None,
+) -> list[float | None]:
     """Convert /finger/imu_chain/state bench-FWD radians to MuJoCo CAD joint radians.
 
-    Matches ros2_ws/src/finger_sim/finger_sim/pose_planner.py (q_cad = -q_imu).
+    Default without offset matches pose_planner.py (q_cad = -q_imu). When CAD rest
+    pose differs from real mechanical zero, q_cad = cad_offset_rad + sign * q_imu.
     """
+    offsets = cad_offset_rad if cad_offset_rad is not None else (0.0,) * len(imu_rad)
+    dir_signs = signs if signs is not None else DEFAULT_CAD_SIGNS
     out: list[float | None] = []
-    for val in imu_rad:
+    for idx, val in enumerate(imu_rad):
         if val is None or not math.isfinite(val):
             out.append(None)
         else:
-            out.append(-float(val))
+            off = float(offsets[idx]) if idx < len(offsets) else 0.0
+            sgn = int(dir_signs[idx]) if idx < len(dir_signs) else -1
+            out.append(off + sgn * float(val))
     return out
+
+
+def rotate_frame(cv2, frame_bgr: np.ndarray, rotate_deg: int) -> np.ndarray:
+    """Rotate a BGR frame clockwise by 0, 90, 180, or 270 degrees."""
+    deg = int(rotate_deg) % 360
+    if deg == 90:
+        return cv2.rotate(frame_bgr, cv2.ROTATE_90_CLOCKWISE)
+    if deg == 180:
+        return cv2.rotate(frame_bgr, cv2.ROTATE_180)
+    if deg == 270:
+        return cv2.rotate(frame_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return frame_bgr
 
 
 def parse_imu_relay_line(line: str) -> dict | None:
@@ -301,7 +325,7 @@ class CameraWorker(QtCore.QThread):
     status_changed = QtCore.Signal(str, bool)  # message, is_ok
 
     def __init__(self, source: str, model_path: Path, scene_path: Path,
-                 hand_filter: str | None = None, parent=None):
+                 hand_filter: str | None = None, rotate_deg: int = 0, parent=None):
         super().__init__(parent)
         self._lock = threading.Lock()
         self._source = source
@@ -313,6 +337,7 @@ class CameraWorker(QtCore.QThread):
         self._reset_selector = False
         self._show_skeleton = True
         self._mirror = False
+        self._rotate_deg = int(rotate_deg) % 360
 
     def set_show_skeleton(self, enabled: bool) -> None:
         with self._lock:
@@ -321,6 +346,10 @@ class CameraWorker(QtCore.QThread):
     def set_mirror(self, enabled: bool) -> None:
         with self._lock:
             self._mirror = bool(enabled)
+
+    def set_rotate_deg(self, deg: int) -> None:
+        with self._lock:
+            self._rotate_deg = int(deg) % 360
 
     def request_reset_selection(self) -> None:
         with self._lock:
@@ -406,11 +435,14 @@ class CameraWorker(QtCore.QThread):
                         consecutive_fails = 0
 
                         with self._lock:
+                            rotate_deg = self._rotate_deg
                             mirror = self._mirror
                             show_skel = self._show_skeleton
                             do_reset = self._reset_selector
                             self._reset_selector = False
 
+                        if rotate_deg:
+                            frame = rotate_frame(cv2, frame, rotate_deg)
                         if mirror:
                             frame = cv2.flip(frame, 1)
                         if do_reset:
@@ -827,8 +859,11 @@ class MuJoCoViewport(QtWidgets.QWidget):
         self._opt.sitegroup[4] = 0  # marker sites hidden unless Markers toggled
         self._opt.sitegroup[5] = 1  # IMU sensor sites & tip_tcp visible
 
+        self._imu_rad: list[float | None] = [0.0, 0.0, 0.0, 0.0]
         self._imu_deg: list[float | None] = [0.0, 0.0, 0.0, 0.0]
         self._imu_valid: list[bool] = [False, False, False, False]
+        self._cad_offset_deg: list[float] = list(DEFAULT_CAD_ZERO_DEG)
+        self._cad_signs: list[int] = list(DEFAULT_CAD_SIGNS)
         self._imu_live = False
         self._imu_hz = 0.0
         self._imu_status = "等待 IMU 姿态估计器数据..."
@@ -839,7 +874,7 @@ class MuJoCoViewport(QtWidgets.QWidget):
         self._last_pos = QtCore.QPointF()
 
         self.apply_preset("oblique")
-        mujoco.mj_forward(self._model, self._data)
+        self._apply_kinematics()
         self.render_now()
 
     def apply_preset(self, name: str) -> None:
@@ -862,6 +897,22 @@ class MuJoCoViewport(QtWidgets.QWidget):
             self._opt.geomgroup[3] = 1 if show_collision else 0
         self._dirty = True
 
+    def set_cad_alignment(self, offset_deg: list[float] | tuple[float, ...],
+                          signs: list[int] | tuple[int, ...] | None = None) -> None:
+        self._cad_offset_deg = [float(v) for v in offset_deg[:4]]
+        if signs is not None:
+            self._cad_signs = [1 if int(s) >= 0 else -1 for s in signs[:4]]
+        self._apply_kinematics()
+
+    def _apply_kinematics(self) -> None:
+        offset_rad = [math.radians(d) for d in self._cad_offset_deg]
+        cad_rad = imu_bench_to_cad_rad(self._imu_rad, offset_rad, self._cad_signs)
+        for idx, q_cad in enumerate(cad_rad):
+            if q_cad is not None:
+                self._data.qpos[self._qadr[idx]] = q_cad
+        self._mujoco.mj_forward(self._model, self._data)
+        self._dirty = True
+
     def set_imu_pose(
         self,
         imu_rad: list[float | None],
@@ -870,17 +921,17 @@ class MuJoCoViewport(QtWidgets.QWidget):
         hz: float,
         status_text: str,
     ) -> None:
-        cad_rad = imu_bench_to_cad_rad(imu_rad)
-        for idx, q_cad in enumerate(cad_rad):
-            if q_cad is not None:
-                self._data.qpos[self._qadr[idx]] = q_cad
-                self._imu_deg[idx] = math.degrees(imu_rad[idx])  # bench FWD deg
-            self._imu_valid[idx] = bool(valid[idx]) if idx < len(valid) else False
+        for idx in range(4):
+            val = imu_rad[idx] if idx < len(imu_rad) else None
+            ok = bool(valid[idx]) if idx < len(valid) else False
+            if val is not None and math.isfinite(val):
+                self._imu_rad[idx] = float(val)
+                self._imu_deg[idx] = math.degrees(float(val))
+            self._imu_valid[idx] = ok
         self._imu_live = is_live
         self._imu_hz = hz
         self._imu_status = status_text
-        self._mujoco.mj_forward(self._model, self._data)
-        self._dirty = True
+        self._apply_kinematics()
 
     def set_imu_status(self, status_text: str, is_live: bool) -> None:
         self._imu_status = status_text
@@ -1077,12 +1128,16 @@ QPushButton:checked {
     border-color: #3db895;
     color: #eafff7;
 }
-QLineEdit {
+QLineEdit, QDoubleSpinBox {
     background-color: #101318;
     border: 1px solid #343e52;
     border-radius: 5px;
-    padding: 3px 8px;
+    padding: 3px 6px;
     color: #eef3fa;
+}
+QPushButton#TinyBtn {
+    padding: 2px 6px;
+    font-size: 11px;
 }
 QCheckBox {
     spacing: 5px;
@@ -1111,12 +1166,51 @@ QLabel#SubMono {
 """
 
 
+def _load_ui_prefs() -> dict:
+    try:
+        if CONFIG_PATH.is_file():
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _save_ui_prefs(prefs: dict) -> None:
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, args: argparse.Namespace):
         super().__init__()
         self._args = args
         self.setWindowTitle("机械手指实时数字孪生 · 手机 MediaPipe 骨骼 & MuJoCo CAD (IMU 实测驱动)")
-        self.resize(1520, 860)
+        self.resize(1540, 880)
+
+        prefs = _load_ui_prefs()
+        self._rotate_deg = (
+            int(args.rotate) % 360
+            if args.rotate is not None
+            else int(prefs.get("rotate_deg", 0)) % 360
+        )
+        if args.cad_zero_deg is not None:
+            self._cad_zero_deg = [float(v) for v in args.cad_zero_deg]
+        elif (isinstance(prefs.get("cad_zero_deg"), list)
+              and len(prefs["cad_zero_deg"]) == 4):
+            self._cad_zero_deg = [float(v) for v in prefs["cad_zero_deg"]]
+        else:
+            self._cad_zero_deg = list(DEFAULT_CAD_ZERO_DEG)
+
+        if (isinstance(prefs.get("cad_signs"), list)
+                and len(prefs["cad_signs"]) == 4):
+            self._cad_signs = [1 if int(s) >= 0 else -1 for s in prefs["cad_signs"]]
+        else:
+            self._cad_signs = list(DEFAULT_CAD_SIGNS)
 
         self._scrcpy = ScrcpyManager(
             video_dev=args.source if args.source.startswith("/dev/video") else "/dev/video2",
@@ -1135,6 +1229,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._build_ui()
         self._bind_shortcuts()
+        self._mujoco_view.set_cad_alignment(self._cad_zero_deg, self._cad_signs)
 
         # Optionally start phone scrcpy stream before camera worker opens /dev/video2
         if args.auto_scrcpy and args.source.startswith("/dev/video"):
@@ -1148,6 +1243,7 @@ class MainWindow(QtWidgets.QMainWindow):
             model_path=args.model,
             scene_path=args.scene,
             hand_filter=args.hand,
+            rotate_deg=self._rotate_deg,
             parent=self,
         )
         self._cam_worker.frame_ready.connect(self._on_camera_frame)
@@ -1206,6 +1302,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._chk_mirror.setChecked(False)
         self._chk_mirror.toggled.connect(lambda v: self._cam_worker.set_mirror(v))
         tb.addWidget(self._chk_mirror)
+
+        self._btn_rotate = QtWidgets.QPushButton(f"旋转: {self._rotate_deg}° (T)")
+        self._btn_rotate.setToolTip("顺时针旋转手机画面 0°/90°/180°/270°（旋转后再做 MediaPipe 识别）")
+        self._btn_rotate.clicked.connect(self._cycle_rotate)
+        tb.addWidget(self._btn_rotate)
 
         btn_reselect = QtWidgets.QPushButton("重选目标指 (R)")
         btn_reselect.clicked.connect(self._reset_selection)
@@ -1301,16 +1402,26 @@ class MainWindow(QtWidgets.QMainWindow):
         lbl_imu_title.setObjectName("SectionTitle")
         self._lbl_imu_status = QtWidgets.QLabel("等待 SSH 连接...")
         self._lbl_imu_status.setObjectName("SubMono")
+        btn_preset_straight = QtWidgets.QPushButton("直立零位(J4+62°)")
+        btn_preset_straight.setObjectName("TinyBtn")
+        btn_preset_straight.clicked.connect(lambda: self._apply_cad_preset(DEFAULT_CAD_ZERO_DEG))
+        btn_preset_zero = QtWidgets.QPushButton("CAD原零(0°)")
+        btn_preset_zero.setObjectName("TinyBtn")
+        btn_preset_zero.clicked.connect(lambda: self._apply_cad_preset((0.0, 0.0, 0.0, 0.0)))
         imu_hdr.addWidget(lbl_imu_title)
+        imu_hdr.addWidget(btn_preset_straight)
+        imu_hdr.addWidget(btn_preset_zero)
         imu_hdr.addStretch(1)
         imu_hdr.addWidget(self._lbl_imu_status)
         imu_layout.addLayout(imu_hdr)
 
         imu_grid = QtWidgets.QGridLayout()
-        imu_grid.setHorizontalSpacing(14)
+        imu_grid.setHorizontalSpacing(12)
         imu_grid.setVerticalSpacing(3)
         self._imu_val_labels: list[QtWidgets.QLabel] = []
         self._imu_sub_labels: list[QtWidgets.QLabel] = []
+        self._cad_offset_spins: list[QtWidgets.QDoubleSpinBox] = []
+        self._cad_sign_btns: list[QtWidgets.QPushButton] = []
         for col, jdesc in enumerate(JOINT_DESC):
             hdr = QtWidgets.QLabel(jdesc)
             hdr.setObjectName("SubMono")
@@ -1318,11 +1429,35 @@ class MainWindow(QtWidgets.QMainWindow):
             val.setObjectName("MonoVal")
             sub = QtWidgets.QLabel("ω: --.-°/s · STALE")
             sub.setObjectName("SubMono")
+
+            adj_row = QtWidgets.QHBoxLayout()
+            adj_row.setContentsMargins(0, 0, 0, 0)
+            adj_row.setSpacing(4)
+            spin = QtWidgets.QDoubleSpinBox()
+            spin.setRange(-180.0, 180.0)
+            spin.setSingleStep(1.0)
+            spin.setDecimals(1)
+            spin.setSuffix("°")
+            spin.setPrefix("零偏 ")
+            spin.setToolTip("CAD零位相对实机机械零位的静态偏置角度")
+            spin.setValue(self._cad_zero_deg[col])
+            spin.valueChanged.connect(self._on_cad_alignment_changed)
+            sign_btn = QtWidgets.QPushButton("-q" if self._cad_signs[col] < 0 else "+q")
+            sign_btn.setObjectName("TinyBtn")
+            sign_btn.setFixedWidth(32)
+            sign_btn.setToolTip("切换该轴 CAD 相对 IMU bench_fwd 的旋转方向 (-q / +q)")
+            sign_btn.clicked.connect(lambda _chk=False, i=col: self._toggle_cad_sign(i))
+            adj_row.addWidget(spin, stretch=1)
+            adj_row.addWidget(sign_btn, stretch=0)
+
             imu_grid.addWidget(hdr, 0, col)
             imu_grid.addWidget(val, 1, col)
             imu_grid.addWidget(sub, 2, col)
+            imu_grid.addLayout(adj_row, 3, col)
             self._imu_val_labels.append(val)
             self._imu_sub_labels.append(sub)
+            self._cad_offset_spins.append(spin)
+            self._cad_sign_btns.append(sign_btn)
         imu_layout.addLayout(imu_grid)
         bottom_row.addWidget(imu_card, stretch=1)
 
@@ -1331,6 +1466,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _bind_shortcuts(self) -> None:
         QtGui.QShortcut(QtGui.QKeySequence("R"), self, self._reset_selection)
+        QtGui.QShortcut(QtGui.QKeySequence("T"), self, self._cycle_rotate)
         QtGui.QShortcut(QtGui.QKeySequence("Q"), self, self.close)
         QtGui.QShortcut(QtGui.QKeySequence("Escape"), self, self.close)
         QtGui.QShortcut(QtGui.QKeySequence("1"), self, lambda: self._mujoco_view.apply_preset("oblique"))
@@ -1339,6 +1475,36 @@ class MainWindow(QtWidgets.QMainWindow):
         QtGui.QShortcut(QtGui.QKeySequence("4"), self, lambda: self._mujoco_view.apply_preset("top"))
 
     # ---- actions ----
+
+    def _save_prefs(self) -> None:
+        _save_ui_prefs({
+            "rotate_deg": self._rotate_deg,
+            "cad_zero_deg": self._cad_zero_deg,
+            "cad_signs": self._cad_signs,
+        })
+
+    def _cycle_rotate(self) -> None:
+        self._rotate_deg = (self._rotate_deg + 90) % 360
+        self._btn_rotate.setText(f"旋转: {self._rotate_deg}° (T)")
+        self._cam_worker.set_rotate_deg(self._rotate_deg)
+        self._save_prefs()
+
+    def _apply_cad_preset(self, offsets: tuple[float, ...]) -> None:
+        for spin, val in zip(self._cad_offset_spins, offsets):
+            spin.blockSignals(True)
+            spin.setValue(float(val))
+            spin.blockSignals(False)
+        self._on_cad_alignment_changed()
+
+    def _toggle_cad_sign(self, idx: int) -> None:
+        self._cad_signs[idx] = 1 if self._cad_signs[idx] < 0 else -1
+        self._cad_sign_btns[idx].setText("-q" if self._cad_signs[idx] < 0 else "+q")
+        self._on_cad_alignment_changed()
+
+    def _on_cad_alignment_changed(self) -> None:
+        self._cad_zero_deg = [float(s.value()) for s in self._cad_offset_spins]
+        self._mujoco_view.set_cad_alignment(self._cad_zero_deg, self._cad_signs)
+        self._save_prefs()
 
     def _apply_source(self) -> None:
         src = self._source_edit.text().strip()
@@ -1486,6 +1652,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mjcf", type=Path, default=DEFAULT_MJCF, help="MuJoCo CAD finger.xml path")
     parser.add_argument("--scene", type=Path, default=DEFAULT_SCENE, help="Scene config JSON path")
     parser.add_argument("--hand", choices=("Left", "Right"), default=None, help="Optional hand-side filter")
+    parser.add_argument("--rotate", type=int, choices=(0, 90, 180, 270), default=None,
+                        help="Initial clockwise rotation of phone video in degrees (0, 90, 180, 270)")
+    parser.add_argument("--cad-zero-deg", type=float, nargs=4, metavar=("J1", "J2", "J3", "J4"), default=None,
+                        help="CAD joint offsets in degrees corresponding to real mechanical zero (default: 0 0 0 62)")
     parser.add_argument("--imu-source", choices=("ssh", "ros", "mock"), default="ssh",
                         help="IMU data source: ssh (default, finger-ros container via SSH), ros (local), or mock")
     parser.add_argument("--ssh-host", default="finger-ros", help="SSH host alias for ROS container (default: finger-ros)")
