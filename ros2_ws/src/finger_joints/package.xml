@@ -2,7 +2,7 @@
 <package format="3">
   <name>finger_joints</name>
   <version>0.1.0</version>
-  <description>Serial-chain AprilTag reprojection and timestamped link IMU fusion.</description>
+  <description>Pure-IMU chain estimator and coordinated PID controller for the four-link finger.</description>
   <maintainer email="dev@example.com">finger</maintainer>
   <license>MIT</license>
   <exec_depend>rclpy</exec_depend>
@@ -11,9 +11,6 @@
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>std_srvs</exec_depend>
   <exec_depend>diagnostic_msgs</exec_depend>
-  <exec_depend>apriltag_msgs</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
-  <exec_depend>python3-opencv</exec_depend>
-  <exec_depend>python3-scipy</exec_depend>
   <export><build_type>ament_python</build_type></export>
 </package>

@@ -1,4 +1,0 @@
-# Estimator cadence for the CAD joint estimator.
-joint_estimator:
-  ros__parameters:
-    publish_hz: 50.0

@@ -1,10 +1,8 @@
-"""Supervised joint-control launch: starts the feedback source, j1..j4 joint_controller nodes,
-and pose_controller.
+"""Supervised pure-IMU joint-control launch: starts imu_chain, j1..j4 controllers,
+pose_controller, and pose_planner.
 
-Feedback defaults to the pure-IMU ``imu_chain`` node (no camera, no tags). Pass
-``feedback:=vision`` for the legacy AprilTag/IMU fusion, which then also needs the
-camera/detector provider from ``real.launch.py``. Motor output stays opt-in; pass
-``bench_motors:=true`` or ``jN_travel_deg:="LOW HIGH"`` to enable it (requires
+Motor output stays opt-in; pass ``bench_motors:=true`` or
+``jN_travel_deg:="LOW HIGH"`` to enable it (requires
 ``RMW_IMPLEMENTATION=rmw_fastrtps_cpp``).
 """
 import json
@@ -25,22 +23,8 @@ BENCH_TRAVEL = {1: (-90, 90), 2: (-10, 30), 3: (0, 90), 4: (-90, 90)}
 
 
 def _calibrations(ref):
-    """Return the tracked (zero, trials) pair for each joint."""
-    return {
-        1: (ref / "j1/zero.json",
-            [ref / "j1/pulse-fwd.json",
-             ref / "j1/pulse-rev.json"]),
-        2: (ref / "j2/zero.json",
-            [ref / "j2/pulse-fwd.json",
-             ref / "j2/pulse-rev.json"]),
-        3: (ref / "j3/zero.json",
-            [ref / "j3/pulse-fwd.json",
-             ref / "j3/pulse-rev.json"]),
-        4: (ref / "j4/zero.json",
-            [ref / "j4/pulse-fwd.json",
-             ref / "j4/pulse-rev.json",
-             ref / "j4/pulse-big-fwd.json"]),
-    }
+    """Return the tracked zero reference for each joint."""
+    return {joint: ref / f"j{joint}/zero.json" for joint in (1, 2, 3, 4)}
 
 
 def _parse_travel(name, raw):
@@ -60,9 +44,6 @@ def _parse_travel(name, raw):
             f"{name}:={raw!r} has non-numeric travel endpoints") from exc
     if not (isfinite(low) and isfinite(high)):
         raise RuntimeError(f"{name}:={raw!r} needs finite travel endpoints")
-    # This mirrors the interval guard in both nodes. It is not a mechanical
-    # limit for any axis: it only rejects a nonsensical or non-zero-crossing
-    # interval before the node would reject it.
     if not (-170 < low <= 0 <= high < 170 and low < high):
         raise RuntimeError(
             f"{name}:={raw!r} must be an increasing finite interval in degrees "
@@ -95,27 +76,20 @@ def _launch_setup(context):
     def value(name):
         return LaunchConfiguration(name).perform(context)
 
-    repo = Path(value("repo")).expanduser()
     ref = Path(value("ref")).expanduser()
     manifest = Path(value("manifest")).expanduser()
     imu_mount = Path(value("imu_mount")).expanduser()
-    feedback = value("feedback")
-    control_mode = value("control_mode").strip() or ("pid" if feedback == "imu" else "segment")
+    control_mode = value("control_mode").strip() or "pid"
     if control_mode not in ("pid", "segment"):
         raise RuntimeError(f"control_mode must be 'pid' or 'segment', got {control_mode!r}")
-    if control_mode == "pid" and feedback != "imu":
-        raise RuntimeError("control_mode:=pid requires feedback:=imu")
     bench = value("bench_motors") == "true"
     travel = {
         joint: (_parse_travel(f"j{joint}_travel_deg", value(f"j{joint}_travel_deg"))
                 or (BENCH_TRAVEL[joint] if bench else None))
         for joint in (1, 2, 3, 4)
     }
-    calibrations = _calibrations(ref)
-    inputs = [path for zero, trials in calibrations.values() for path in (zero, *trials)] + [manifest]
-    if feedback == "imu":
-        inputs.append(imu_mount)
-    _preflight(inputs)
+    zeros = _calibrations(ref)
+    _preflight(list(zeros.values()) + [manifest, imu_mount])
 
     actuating = [joint for joint, interval in travel.items() if interval is not None]
     if actuating and os.environ.get("RMW_IMPLEMENTATION") != REQUIRED_RMW:
@@ -126,23 +100,16 @@ def _launch_setup(context):
             f"{os.environ.get('RMW_IMPLEMENTATION', '<unset>')}); "
             "leave bench_motors false and omit all travel overrides for read-only estimation")
 
-    nodes = []
-    if feedback == "imu":
-        nodes.append(Node(
+    nodes = [
+        Node(
             package="finger_joints", executable="imu_chain",
             arguments=["--ref", str(ref), "--manifest", str(manifest),
                        "--imu-mount", str(imu_mount)],
-            output="screen"))
+            output="screen"),
+    ]
     for joint in (1, 2, 3, 4):
-        zero, trials = calibrations[joint]
-        arguments = ["--joint", str(joint), "--zero", str(zero)]
-        if feedback == "imu":
-            # Inertial feedback ignores the archived pulse trials: the motor sign
-            # comes from the zero reference and the verified travel is explicit.
-            arguments += ["--imu-chain", "--control-mode", control_mode]
-        else:
-            for trial in trials:
-                arguments += ["--trial", str(trial)]
+        arguments = ["--joint", str(joint), "--zero", str(zeros[joint]),
+                     "--imu-chain", "--control-mode", control_mode]
         interval = travel[joint]
         if interval is not None:
             arguments += ["--verified-travel-deg",
@@ -167,7 +134,7 @@ def _launch_setup(context):
         package="finger_sim", executable="pose_planner", output="screen",
         condition=IfCondition(LaunchConfiguration("planner")),
         parameters=[{"manifest": str(manifest),
-                     "imu_chain": feedback == "imu",
+                     "imu_chain": True,
                      "coordinated": control_mode == "pid",
                      "mode": value("planner_mode"),
                      "rate_hz": 15.0}]))
@@ -183,30 +150,19 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "ref",
             default_value=PathJoinSubstitution([repo, CALIBRATION]),
-            description=(
-                "tracked calibration directory (zero references for imu_chain; "
-                "pulse trials only for feedback:=vision)")),
+            description="tracked calibration directory (zero references for imu_chain)"),
         DeclareLaunchArgument(
             "manifest",
             default_value=PathJoinSubstitution(
                 [repo, "simulation/models/manifest.json"]),
-            description=(
-                "manifest supplying the ordered J1..J4 hinge names")),
+            description="manifest supplying the ordered J1..J4 hinge names"),
         DeclareLaunchArgument(
             "imu_mount",
             default_value=PathJoinSubstitution([repo, IMU_MOUNT]),
-            description=(
-                "sensor-to-body mount JSON for imu_chain (feedback:=imu only)")),
+            description="verified sensor-to-body mount JSON for imu_chain"),
         DeclareLaunchArgument(
-            "feedback", default_value="imu", choices=["imu", "vision"],
-            description=(
-                "imu = pure IMU chain (no camera/tags); "
-                "vision = legacy AprilTag/IMU fusion from real.launch.py")),
-        DeclareLaunchArgument(
-            "control_mode", default_value="", choices=["", "pid", "segment"],
-            description=(
-                "empty = pid for feedback:=imu and segment for feedback:=vision; "
-                "pid runs continuous 50 Hz PID with simultaneous 4-axis coordination")),
+            "control_mode", default_value="pid", choices=["pid", "segment"],
+            description="pid runs continuous 50 Hz PID with 4-axis coordination"),
         DeclareLaunchArgument(
             "bench_motors", default_value="false", choices=["false", "true"],
             description="opt in to the operator-confirmed travel for all four bench axes"),

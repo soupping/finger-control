@@ -2,11 +2,60 @@
 from collections import deque
 from dataclasses import dataclass
 import json
-from math import atan2, cos, radians, sin
+from math import atan2, cos, pi, radians, sin
 
 import numpy as np
 
-from .single_joint_fusion import NS, pulse_axis, unit, vector, wrap
+NS = 1_000_000_000
+
+
+def wrap(q):
+    return (q + pi) % (2 * pi) - pi
+
+
+def vector(values):
+    v = np.asarray(values, dtype=float)
+    if v.shape != (3,) or not np.isfinite(v).all():
+        raise ValueError("expected a finite 3-vector")
+    return v
+
+
+def unit(v):
+    norm = np.linalg.norm(v)
+    if norm < 1e-6:
+        raise ValueError("unobservable vector direction")
+    return v / norm
+
+
+def pulse_axis(trials, joint):
+    """Positive electrical direction in raw sensor axes, from signed gyro integrals."""
+    signed_axes = {1: [], -1: []}
+    for trial in trials:
+        sign = trial["command_sign"]
+        if (trial["joint"] != joint or sign not in signed_axes or not trial["stop_ack"]
+                or trial["modeled_delta_rad"] * sign < .05):
+            continue
+        start, stop = trial["switch_ns"], trial["stop_ns"]
+        samples = [row for row in trial["imu"][f"link{joint}"]
+                   if start - 650_000_000 < row["stamp_ns"] < stop + 450_000_000]
+        pre = [vector(row["gyro_rad_s"]) for row in samples if row["stamp_ns"] < start - 120_000_000]
+        motion = sorted((row["stamp_ns"], vector(row["gyro_rad_s"])) for row in samples
+                        if row["stamp_ns"] > start - 30_000_000)
+        if len(pre) < 5 or len(motion) < 5:
+            continue
+        stamps = np.array([stamp - start for stamp, _ in motion]) / NS
+        if np.any((np.diff(stamps) <= 0) | (np.diff(stamps) > .09)):
+            continue
+        gyro = np.stack([gyro for _, gyro in motion]) - np.median(pre, axis=0)
+        delta = np.diff(stamps) @ ((gyro[1:] + gyro[:-1]) / 2)
+        if np.linalg.norm(delta) >= radians(1):
+            signed_axes[sign].append(sign * unit(delta))
+    if not all(signed_axes.values()):
+        raise ValueError(f"need back-and-forth J{joint} gyro pulses with confirmed STOP")
+    forward, reverse = [unit(np.mean(signed_axes[sign], axis=0)) for sign in (1, -1)]
+    if forward @ reverse < .92:
+        raise ValueError(f"J{joint} gyro axis disagrees between motor directions")
+    return unit(forward + reverse)
 
 NAMES = [f'J{i}' for i in range(1, 5)]
 MAX_GAP = 120_000_000

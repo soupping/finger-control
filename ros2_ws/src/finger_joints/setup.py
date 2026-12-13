@@ -14,11 +14,10 @@ setup(
     zip_safe=True,
     maintainer="finger",
     maintainer_email="dev@example.com",
-    description="Hinge-angle estimator for the four-link finger",
+    description="Pure-IMU chain estimator and 4-axis PID controller for the finger",
     license="MIT",
     entry_points={
         "console_scripts": [
-            "joint_estimator = finger_joints.joint_estimator:main",
             "imu_chain = finger_joints.imu_chain:main",
             "joint_controller = finger_joints.joint_controller:main",
             "pose_controller = finger_joints.pose_controller:main",

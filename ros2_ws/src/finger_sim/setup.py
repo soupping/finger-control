@@ -1,5 +1,3 @@
-from glob import glob
-
 from setuptools import setup
 
 package_name = "finger_sim"
@@ -11,21 +9,16 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml"]),
-        ("share/" + package_name + "/assets/tag36h11", glob("assets/tag36h11/*.png")),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
     maintainer="finger",
     maintainer_email="dev@example.com",
-    description="MuJoCo hardware emulator and display",
+    description="MuJoCo kinematics planner for the four-link finger",
     license="MIT",
     entry_points={
         "console_scripts": [
-            "hardware_sim = finger_sim.hardware_sim:main",
-            "joint_view = finger_sim.joint_view:main",
             "pose_planner = finger_sim.pose_planner:main",
-            "joint_accuracy = finger_sim.joint_accuracy:main",
-            "joint_trajectory = finger_sim.trajectory:main",
         ],
     },
 )
