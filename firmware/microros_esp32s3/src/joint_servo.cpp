@@ -5,6 +5,7 @@
 void JointServo::release(uint8_t joint) {
   cmd_[joint].on = false;
   cmd_[joint].dir = 1;
+  cmd_[joint].effort = 0.0f;
 }
 
 void JointServo::release_all() {
@@ -45,9 +46,12 @@ CommandResult JointServo::commandOne(uint8_t joint, double value,
     return CommandResult::kReleased;
   }
   if (!std::isfinite(value)) return CommandResult::kRejectedValue;
+  const double mag = std::fabs(value);
+  const float effort = static_cast<float>(mag > 1.0 ? 1.0 : mag);
   const int8_t joint_dir = value > 0.0 ? 1 : -1;
   cmd_[joint].on = true;
   cmd_[joint].dir = static_cast<int8_t>(joint_dir * cfg::JOINT_DIR_SIGN[joint]);
+  cmd_[joint].effort = effort;
   last_cmd_ms_[joint] = now_ms;
   return CommandResult::kApplied;
 }

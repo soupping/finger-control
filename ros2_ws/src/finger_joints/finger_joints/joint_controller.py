@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from dataclasses import dataclass
 import heapq
 import json
 from math import copysign, degrees, isfinite, isnan, radians
@@ -35,6 +36,7 @@ LAG = 15_000_000  # 15 ms EKF playout lag
 TOLERANCE = radians(2.5)
 ESTIMATE_PERIOD = .02
 COMMAND_PERIOD = .05
+PID_COMMAND_PERIOD = .02
 POSE_LEASE = .35  # seconds; coordinated setpoints must be renewed by the pose node
 MOTION_VISION_AGE = .65 * NS
 GYRO_ANCHOR_AGE = 1.25 * NS
@@ -42,12 +44,76 @@ OPTICAL_AGE = MOTION_VISION_AGE - LAG
 SEGMENT_NS = 400_000_000
 SEGMENT_ANGLE = radians(10)
 COAST_S = .12  # J4 travelled ~4 degrees after release at ~33 deg/s.
+PID_COAST_CUTOFF = .08
+PID_SETTLE_NS = 80_000_000
 NAN = float("nan")
 CHAIN_TOPIC = "/finger/imu_chain/state"
 CHAIN_FUTURE_NS = 50_000_000
 CHAIN_STALE_NS = 120_000_000
 CHAIN_REST_RATE = radians(1)
 CHAIN_SETTLE_NS = 300_000_000
+
+
+@dataclass(frozen=True)
+class PidGains:
+    """Per-joint continuous PID gains in joint-space radians / [-1, 1] effort."""
+
+    kp: float = 2.4
+    ki: float = 0.40
+    kd: float = 0.32
+    i_zone_rad: float = radians(15.0)
+    i_max: float = 0.25
+    u_min: float = 0.35
+    stop_rate_rad_s: float = radians(4.0)
+    settle_ns: int = PID_SETTLE_NS
+
+
+class PidRegulator:
+    """Anti-windup PID with velocity-on-measurement and early-coast release."""
+
+    def __init__(self, gains: PidGains | None = None):
+        self.gains = gains or PidGains()
+        self.integral = 0.0
+        self.last_stamp_ns: int | None = None
+
+    def reset(self) -> None:
+        self.integral = 0.0
+        self.last_stamp_ns = None
+
+    def step(self, error: float, rate: float, now_ns: int, tolerance: float) -> float:
+        """Compute normalized joint-space effort in [-1.0, +1.0] (0.0 = coast)."""
+        g = self.gains
+        if self.last_stamp_ns is None or now_ns <= self.last_stamp_ns:
+            dt = PID_COMMAND_PERIOD
+        else:
+            dt = min(0.1, max(0.002, (now_ns - self.last_stamp_ns) / NS))
+        self.last_stamp_ns = now_ns
+
+        if abs(error) <= tolerance:
+            self.integral *= 0.8
+            return 0.0
+
+        p_term = g.kp * error
+        d_term = -g.kd * rate
+        u_pd = p_term + self.integral + d_term
+
+        if abs(error) <= g.i_zone_rad:
+            saturated_same = (u_pd >= 1.0 and error > 0.0) or (u_pd <= -1.0 and error < 0.0)
+            if not saturated_same:
+                self.integral = max(-g.i_max, min(g.i_max, self.integral + g.ki * error * dt))
+        else:
+            self.integral = 0.0
+
+        u_raw = p_term + self.integral + d_term
+        # Never reverse-plug while approaching the target inside braking distance:
+        # release and let inertia coast into the deadband smoothly.
+        if u_raw * error <= 0.0:
+            return 0.0
+        if abs(u_raw) < PID_COAST_CUTOFF and abs(rate) > g.stop_rate_rad_s:
+            return 0.0
+
+        mag = min(1.0, max(g.u_min, abs(u_raw)))
+        return copysign(mag, error)
 
 GATE_MESSAGES = {
     "motor_state": "motor state is stale or missing",
@@ -84,12 +150,21 @@ def inertial_calibration(zero, joint):
 
 
 class JointController(Node):
-    def __init__(self, cal, travel, tolerance=TOLERANCE, imu_chain=False):
+    def __init__(self, cal, travel, tolerance=TOLERANCE, imu_chain=False,
+                 control_mode="segment", pid_gains=None):
+        if control_mode not in ("segment", "pid"):
+            raise ValueError(f"control_mode must be 'segment' or 'pid', got {control_mode!r}")
+        if control_mode == "pid" and not imu_chain:
+            raise ValueError("control_mode='pid' requires imu_chain=True")
         self.joint = cal.joint
         self.tolerance = tolerance
         self.name = f"J{self.joint}"
         super().__init__(f"j{self.joint}_controller")
         self.imu_chain = imu_chain
+        self.control_mode = control_mode
+        self.pid = PidRegulator(pid_gains)
+        self.pid_settled_since = None
+        self.streaming = False
         self.travel = travel
         self.target_rad = None
         self.pose_deadline = None
@@ -149,7 +224,8 @@ class JointController(Node):
         steady = Clock(clock_type=ClockType.STEADY_TIME)
         self.create_timer(ESTIMATE_PERIOD, self.tick, clock=steady)
         if self.motor is not None:
-            self.create_timer(COMMAND_PERIOD, self.control, clock=steady)
+            period = PID_COMMAND_PERIOD if self.control_mode == "pid" else COMMAND_PERIOD
+            self.create_timer(period, self.control, clock=steady)
 
     def on_state(self, msg):
         stamp, now = stamp_ns(msg), time.time_ns()
@@ -189,9 +265,17 @@ class JointController(Node):
         if command < self.pose_id or command <= 0 or msg.name != JOINTS or len(msg.position) != len(JOINTS):
             return
         target = msg.position[self.joint - 1]
+        streaming = msg.header.frame_id == "stream"
         if command == self.pose_id:
             if self.pose_deadline is not None and isfinite(target):
                 self.pose_deadline = time.monotonic() + POSE_LEASE
+                if self.control_mode == "pid" and streaming:
+                    self.streaming = True
+                    target_rad = target
+                    if (self.travel is not None and isfinite(target_rad)
+                            and self.travel[0] <= target_rad <= self.travel[1]):
+                        self.target_rad = target_rad
+                        self.pid_settled_since = None
                 return
             if self.pose_deadline is None and isnan(target):
                 return
@@ -199,13 +283,16 @@ class JointController(Node):
         if isfinite(target) and self.travel is not None and not self.motion_enabled():
             return
         self.pose_id = command
-        self.set_target(degrees(target), leased=True)
+        self.set_target(degrees(target), leased=True, streaming=streaming)
 
-    def set_target(self, target, *, leased):
+    def set_target(self, target, *, leased, streaming=False):
         if isnan(target):
             was_active = self.target_rad is not None
             self.pose_deadline = None
             self.target_rad = None
+            self.streaming = False
+            self.pid_settled_since = None
+            self.pid.reset()
             self.blocked = None
             self.release()
             if not leased or was_active:
@@ -218,12 +305,23 @@ class JointController(Node):
         elif not self.motion_enabled():
             reason = "motor is not armed or its status is stale"
         else:
+            continuous_update = (
+                self.control_mode == "pid"
+                and leased
+                and streaming
+                and self.target_rad is not None
+            )
             self.pose_deadline = time.monotonic() + POSE_LEASE if leased else None
             self.direct_deadline = time.monotonic() + 20. if not leased else 0.
-            self.release()
+            self.streaming = bool(streaming and leased)
+            self.pid_settled_since = None
+            if not continuous_update:
+                self.release()
+                self.pid.reset()
             self.target_rad = radians(target)
             self.blocked = None
-            self.status("accepted", target)
+            if not continuous_update:
+                self.status("accepted", target)
             return
         self.status("rejected", target if isfinite(target) else None, reason)
 
@@ -606,6 +704,9 @@ class JointController(Node):
 
     def clear_target(self, reason="motor disarmed, faulted or status timed out"):
         self.pose_deadline = None
+        self.streaming = False
+        self.pid_settled_since = None
+        self.pid.reset()
         self.blocked = None
         if self.target_rad is not None:
             self.target_rad = None
@@ -677,6 +778,66 @@ class JointController(Node):
         self.note_gate(None, estimate=angle)
         self.motor.publish(Float64(data=self.cal.motor_sign * direction))
 
+    def chain_pid_control(self, now_ns):
+        """Drive one axis continuously at 50 Hz using PID over synchronized imu_chain."""
+        sample = self.chain
+        if (sample is None
+                or not -CHAIN_FUTURE_NS <= now_ns - sample[0] <= CHAIN_STALE_NS):
+            self.chain_rest_since = None
+            self.pid_settled_since = None
+            self.pid.reset()
+            self.release()
+            self.note_gate("chain_stale")
+            return
+        _, angle, rate = sample
+        estimate = angle if isfinite(angle) else None
+
+        def block(reason, detail=None):
+            self.pid_settled_since = None
+            self.release()
+            self.note_gate(reason, detail, estimate=estimate)
+
+        if estimate is None or not isfinite(rate):
+            self.chain_rest_since = None
+            self.pid.reset()
+            return block("chain_nan")
+
+        error = self.target_rad - angle
+        lo, hi = self.travel
+        if abs(error) <= self.tolerance and abs(rate) <= self.pid.gains.stop_rate_rad_s:
+            self.release()
+            if self.streaming:
+                self.note_gate(None, estimate=angle)
+                return
+            if self.pid_settled_since is None:
+                self.pid_settled_since = now_ns
+                self.note_gate(None, estimate=angle)
+                return
+            if now_ns - self.pid_settled_since < self.pid.gains.settle_ns:
+                return
+            command_id = self.active_id()
+            target = degrees(self.target_rad)
+            self.target_rad = self.pose_deadline = self.blocked = None
+            self.pid_settled_since = None
+            self.pid.reset()
+            self.status("reached", target, command_id=command_id, estimate=angle)
+            return
+
+        self.pid_settled_since = None
+        effort = self.pid.step(error, rate, now_ns, self.tolerance)
+        if effort == 0.0:
+            self.release()
+            self.note_gate(None, estimate=angle)
+            return
+
+        if (effort > 0.0 and angle > hi) or (effort < 0.0 and angle < lo):
+            self.pid.reset()
+            return block("travel_margin")
+
+        self.driving = True
+        self.note_gate(None, estimate=angle)
+        self.motor.publish(Float64(data=self.cal.motor_sign * effort))
+
     def control(self):
         """Apply a bounded model step towards the measured error; release at arrival."""
         if self.target_rad is None:
@@ -697,7 +858,10 @@ class JointController(Node):
                            estimate=None if self.feedback is None else self.feedback[1])
             return
         if self.imu_chain:
-            self.chain_control(now_ns)
+            if self.control_mode == "pid":
+                self.chain_pid_control(now_ns)
+            else:
+                self.chain_control(now_ns)
             return
         if self.feedback is None:
             self.release()
@@ -804,6 +968,12 @@ def parser():
                    help="independently checked free travel; omitted means read-only")
     p.add_argument("--tolerance-deg", type=float, default=degrees(TOLERANCE),
                    help="settled target tolerance (default 2.5)")
+    p.add_argument("--control-mode", choices=("segment", "pid"), default="segment",
+                   help="IMU chain actuation law: legacy segment stepping or continuous PID")
+    p.add_argument("--pid-kp", type=float, default=PidGains.kp, help="PID proportional gain (1/rad)")
+    p.add_argument("--pid-ki", type=float, default=PidGains.ki, help="PID integral gain (1/(rad*s))")
+    p.add_argument("--pid-kd", type=float, default=PidGains.kd, help="PID derivative damping (s/rad)")
+    p.add_argument("--pid-umin", type=float, default=PidGains.u_min, help="Minimum active effort in [0, 1]")
     return p
 
 
@@ -814,6 +984,12 @@ def main():
     tolerance = radians(args.tolerance_deg)
     if not 1. <= args.tolerance_deg <= 15. or not isfinite(tolerance):
         p.error("tolerance-deg must be between 1 and 15")
+    if args.control_mode == "pid" and not args.imu_chain:
+        p.error("--control-mode pid requires --imu-chain")
+    if not (0.0 <= args.pid_umin <= 1.0) or not all(
+        isfinite(v) and v >= 0.0 for v in (args.pid_kp, args.pid_ki, args.pid_kd, args.pid_umin)
+    ):
+        p.error("PID gains must be finite non-negative numbers with pid-umin in [0, 1]")
     if travel is not None:
         if os.getenv("RMW_IMPLEMENTATION") != "rmw_fastrtps_cpp":
             p.error("motor control needs Fast DDS for the firmware's STOP service")
@@ -833,8 +1009,10 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    pid_gains = PidGains(kp=args.pid_kp, ki=args.pid_ki, kd=args.pid_kd, u_min=args.pid_umin)
     node = JointController(cal, tuple(map(radians, travel)) if travel is not None else None,
-                           tolerance, imu_chain=args.imu_chain)
+                           tolerance, imu_chain=args.imu_chain,
+                           control_mode=args.control_mode, pid_gains=pid_gains)
     try:
         node.run()
     except KeyboardInterrupt:

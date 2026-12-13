@@ -180,10 +180,17 @@ void applyMotorCommandsLocked() {
   for (uint8_t j = 0; j < 4; ++j) {
     const MotorCommand& want = g_servo.motor(j);
     const MotorCommand& have = g_applied[j];
-    if (want.on == have.on && (!want.on || want.dir == have.dir)) continue;
+    if (want.on == have.on &&
+        (!want.on || (want.dir == have.dir && want.effort == have.effort))) {
+      continue;
+    }
     const uint8_t motor = cfg::MOTOR_OF_JOINT[j];
     if (want.on) {
-      g_driver.drive(motor, want.dir);
+      const long scaled = std::lround(
+          static_cast<double>(want.effort) * cfg::PWM_DUTY_OF_MOTOR[motor - 1]);
+      const uint8_t duty =
+          scaled <= 0 ? 0 : static_cast<uint8_t>(scaled > 255 ? 255 : scaled);
+      g_driver.drive(motor, want.dir, duty);
     } else {
       g_driver.coast(motor);
     }

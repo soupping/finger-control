@@ -14,8 +14,8 @@ from std_msgs.msg import Bool, Float64, Float64MultiArray, String
 from std_srvs.srv import Trigger
 
 from finger_joints.joint_controller import (
-    CHAIN_SETTLE_NS, CHAIN_STALE_NS, LAG, POSE_LEASE, JointController,
-    inertial_calibration, parser, stamp_ns)
+    CHAIN_SETTLE_NS, CHAIN_STALE_NS, LAG, PID_SETTLE_NS, POSE_LEASE,
+    JointController, PidGains, PidRegulator, inertial_calibration, parser, stamp_ns)
 from finger_joints.pose_controller import PoseController
 
 
@@ -1068,5 +1068,200 @@ class JointControllerTest(unittest.TestCase):
         args = parser().parse_args(['--zero', 'zero.json'])
         self.assertFalse(args.imu_chain)
         self.assertIsNone(args.trial)
-        args = parser().parse_args(['--zero', 'zero.json', '--imu-chain'])
+        self.assertEqual(args.control_mode, 'segment')
+        args = parser().parse_args(['--zero', 'zero.json', '--imu-chain', '--control-mode', 'pid'])
         self.assertTrue(args.imu_chain)
+        self.assertEqual(args.control_mode, 'pid')
+
+    def test_pid_regulator_modulates_effort_coasts_early_and_resets(self):
+        reg = PidRegulator(PidGains(kp=2.4, ki=0.4, kd=0.32, u_min=0.35))
+        tol = radians(2.5)
+        t = 1_000_000_000
+        # Large positive error -> saturated +1.0
+        u_big = reg.step(radians(40.), 0.0, t, tol)
+        self.assertAlmostEqual(u_big, 1.0)
+        # Smaller static error -> proportional effort between u_min and 1.0
+        t += 20_000_000
+        u_mid = reg.step(radians(12.), 0.0, t, tol)
+        self.assertGreater(u_mid, 0.35)
+        self.assertLess(u_mid, 1.0)
+        # Approaching target fast -> derivative braking triggers early coast (0.0), never reverse-plugging
+        t += 20_000_000
+        u_coast = reg.step(radians(4.), radians(35.), t, tol)
+        self.assertEqual(u_coast, 0.0)
+        # Inside deadband -> 0.0
+        t += 20_000_000
+        self.assertEqual(reg.step(radians(1.5), 0.0, t, tol), 0.0)
+
+    def test_pid_joint_controller_drives_continuously_without_segment_stops(self):
+        controller = JointController(
+            SimpleNamespace(joint=3, motor_sign=-1.), (0., radians(98)),
+            imu_chain=True, control_mode='pid')
+        for timer in controller.timers:
+            timer.cancel()
+        self.addCleanup(controller.destroy_node)
+
+        motors, statuses = [], []
+        self.probe.create_subscription(
+            Float64, '/finger/motor/J3', lambda msg: motors.append(msg.data), 20)
+        self.probe.create_subscription(
+            String, '/finger/j3/target_status',
+            lambda msg: statuses.append(json.loads(msg.data)), 10)
+        publisher = self.probe.create_publisher(JointState, '/finger/imu_chain/state', 5)
+        self.spin_until(controller, lambda: publisher.get_subscription_count() == 1
+                        and controller.motor.get_subscription_count() == 1
+                        and controller.result.get_subscription_count() == 1)
+        self.set_motion(controller)
+        controller.set_target(35., leased=False)
+
+        # Should start moving immediately without needing 0.3s pre-start settling,
+        # and keep driving continuously past >10 deg without segment stop gates.
+        for deg in (0., 12., 22.):
+            self.publish_chain(controller, publisher, [0., 0., radians(deg), 0.],
+                               [0., 0., radians(20.), 0.])
+            controller.control()
+            self.spin_for(controller, .02)
+            self.assertTrue(controller.driving)
+            self.assertIsNone(controller.blocked)
+        self.assertTrue(all(isfinite(m) and m < 0.0 for m in motors[-3:]))
+        self.assertGreater(abs(motors[0]), abs(motors[-1]))  # effort tapers as error drops
+
+        # Within tolerance and low rate for >= PID_SETTLE_NS -> releases and reports reached.
+        self.publish_chain(controller, publisher, [0., 0., radians(34.5), 0.], [0.] * 4)
+        controller.control()
+        self.spin_for(controller, .02)
+        self.assertFalse(controller.driving)
+        self.assertTrue(isnan(motors[-1]))
+        self.assertNotIn('reached', [r['state'] for r in statuses])
+        time.sleep((PID_SETTLE_NS / 1e9) + 0.02)
+        self.publish_chain(controller, publisher, [0., 0., radians(34.6), 0.], [0.] * 4)
+        controller.control()
+        self.spin_until(controller, lambda: any(r['state'] == 'reached' for r in statuses))
+
+    def test_coordinated_pose_and_pid_drive_all_four_axes_simultaneously(self):
+        travel_deg = [(-90., 90.), (-10., 30.), (0., 90.), (-90., 90.)]
+        travel_rad = [(radians(lo), radians(hi)) for lo, hi in travel_deg]
+        pose = PoseController(travel_deg, coordinated=True)
+        self.addCleanup(pose.destroy_node)
+
+        signs = (-1., -1., 1., 1.)
+        joints = []
+        for idx, (bounds, sign) in enumerate(zip(travel_rad, signs), 1):
+            jc = JointController(
+                SimpleNamespace(joint=idx, motor_sign=sign), bounds,
+                imu_chain=True, control_mode='pid')
+            for timer in jc.timers:
+                timer.cancel()
+            self.addCleanup(jc.destroy_node)
+            joints.append(jc)
+
+        cmds = {j: float('nan') for j in range(1, 5)}
+        motor_hist = {j: [] for j in range(1, 5)}
+        for j in range(1, 5):
+            self.probe.create_subscription(
+                Float64, f'/finger/motor/J{j}',
+                lambda msg, j=j: (cmds.__setitem__(j, msg.data), motor_hist[j].append(msg.data)), 20)
+        pose_statuses = []
+        self.probe.create_subscription(
+            String, '/finger/pose/status', lambda msg: pose_statuses.append(json.loads(msg.data)), 10)
+        chain_pub = self.probe.create_publisher(JointState, '/finger/imu_chain/state', 5)
+        target_pub = self.probe.create_publisher(Float64MultiArray, '/finger/pose/target', 10)
+        stream_pub = self.probe.create_publisher(Float64MultiArray, '/finger/pose/stream', 10)
+
+        nodes = [pose, *joints]
+        end = time.monotonic() + 2.0
+        while time.monotonic() < end and (
+            pose.setpoints.get_subscription_count() < 4
+            or chain_pub.get_subscription_count() < 4
+            or target_pub.get_subscription_count() < 1
+            or stream_pub.get_subscription_count() < 1
+            or any(jc.out.get_subscription_count() < 1 for jc in joints)
+            or any(jc.result.get_subscription_count() < 1 for jc in joints)
+        ):
+            for n in nodes:
+                rclpy.spin_once(n, timeout_sec=.005)
+            rclpy.spin_once(self.probe, timeout_sec=.005)
+
+        for _ in range(3):
+            self.armed_pub.publish(Bool(data=True))
+            self.fault_pub.publish(Bool(data=False))
+            for n in nodes:
+                rclpy.spin_once(n, timeout_sec=.005)
+            rclpy.spin_once(self.probe, timeout_sec=.005)
+
+        q = np.zeros(4)
+        dq = np.zeros(4)
+
+        def pump(rounds=2):
+            for _ in range(rounds):
+                for n in nodes:
+                    rclpy.spin_once(n, timeout_sec=.002)
+                rclpy.spin_once(self.probe, timeout_sec=.002)
+
+        def step_plant(dt=0.02, pause_s=0.0):
+            now_ns = time.time_ns()
+            self.armed_pub.publish(Bool(data=True))
+            self.fault_pub.publish(Bool(data=False))
+            msg = JointState(name=['J1', 'J2', 'J3', 'J4'], position=q.tolist(), velocity=dq.tolist())
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(now_ns, 1_000_000_000)
+            chain_pub.publish(msg)
+            pump(2)
+            for jc in joints:
+                jc.state.append((now_ns, now_ns, (0., 0., 0., 0.)))
+                jc.tick()
+            pump(2)
+            pose.tick()
+            pump(2)
+            for jc in joints:
+                jc.control()
+            pump(2)
+            if pause_s > 0.0:
+                time.sleep(pause_s)
+            # First-order velocity response plant with realistic sign polarity
+            for i in range(4):
+                u = cmds[i + 1]
+                eff = 0.0 if isnan(u) else signs[i] * u
+                target_vel = eff * radians(45.0)
+                dq[i] += (target_vel - dq[i]) * min(1.0, dt / 0.08)
+                q[i] += dq[i] * dt
+
+        goal = [20., 15., 30., 25.]
+        end = time.monotonic() + 2.0
+        while time.monotonic() < end and (
+            not pose.motion_enabled() or pose.plan(goal)[1] is not None
+        ):
+            step_plant()
+        self.assertIsNone(pose.plan(goal)[1])
+        self.assertTrue(pose.motion_enabled())
+        target_pub.publish(Float64MultiArray(data=goal))
+
+        # After 3 control ticks (~60 ms), ALL 4 joints must be driving simultaneously!
+        for _ in range(3):
+            step_plant()
+        self.assertTrue(all(jc.driving for jc in joints), f"Expected all 4 driving simultaneously, got {[jc.driving for jc in joints]}")
+
+        # Closed-loop PID brings all 4 axes to [20, 15, 30, 25] -> PoseController finishes reached.
+        for _ in range(140):
+            near = all(abs(degrees(q[i]) - goal[i]) <= 2.5 for i in range(4))
+            step_plant(pause_s=0.025 if near else 0.0)
+            if pose.active is None and any(r['state'] == 'reached' for r in pose_statuses):
+                break
+        self.assertIsNone(pose.active)
+        self.assertTrue(any(r['state'] == 'reached' for r in pose_statuses))
+        for actual, want in zip(np.degrees(q), goal):
+            self.assertAlmostEqual(actual, want, delta=3.0)
+
+        # Now verify /finger/pose/stream updates all 4 targets seamlessly while moving.
+        stream_pub.publish(Float64MultiArray(data=[5., 0., 10., 5.]))
+        for _ in range(5):
+            step_plant()
+        self.assertIsNotNone(pose.active)
+        self.assertTrue(pose.active.streaming)
+        stream_pub.publish(Float64MultiArray(data=[0., 0., 0., 0.]))
+        for _ in range(100):
+            step_plant()
+        self.assertTrue(all(abs(degrees(v)) <= 3.0 for v in q))
+        stream_pub.publish(Float64MultiArray(data=[float('nan')] * 4))
+        for _ in range(5):
+            step_plant()
+        self.assertIsNone(pose.active)

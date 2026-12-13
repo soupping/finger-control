@@ -84,6 +84,21 @@ int main() {
   servo.tick(510);
   check(servo.motor(1).on, "axis 1 drives again while armed");
 
+  // Proportional effort scaling in (0, 1] and clamping above 1.0.
+  check(servo.commandOne(0, 0.5, 520) == CommandResult::kApplied,
+        "fractional positive command applied");
+  check(servo.motor(0).on && std::fabs(servo.motor(0).effort - 0.5f) < 1e-6f,
+        "effort reflects 0.5");
+  check(std::fabs(servo.position(0) - 0.5f) < 1e-6f,
+        "state reflects +0.5 effort");
+  check(servo.commandOne(0, -2.5, 530) == CommandResult::kApplied,
+        "over-unity negative command clamped");
+  check(servo.motor(0).dir == -cfg::JOINT_DIR_SIGN[0] &&
+            std::fabs(servo.motor(0).effort - 1.0f) < 1e-6f,
+        "effort clamped to 1.0");
+  check(servo.commandOne(0, 0.0, 540) == CommandResult::kReleased,
+        "0.0 releases after fractional command");
+
   servo.stopAll(1000);
   check(!servo.armed(), "stop drops arm latch");
   check(!servo.fault(), "stop clears fault");

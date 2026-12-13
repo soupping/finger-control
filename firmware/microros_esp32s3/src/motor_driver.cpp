@@ -58,7 +58,16 @@ void Tb6612Driver::update_stby() {
 }
 
 void Tb6612Driver::drive(uint8_t motor, int8_t dir) {
+  if (motor < 1 || motor > cfg::NUM_MOTORS) return;
+  drive(motor, dir, cfg::PWM_DUTY_OF_MOTOR[motor - 1]);
+}
+
+void Tb6612Driver::drive(uint8_t motor, int8_t dir, uint8_t duty) {
   if (motor < 1 || motor > cfg::NUM_MOTORS || dir == 0) return;
+  if (duty == 0) {
+    coast(motor);
+    return;
+  }
   bool in1 = false;
   bool in2 = false;
   coil_levels(dir, cfg::INVERT_DIRECTION[motor - 1], in1, in2);
@@ -66,7 +75,7 @@ void Tb6612Driver::drive(uint8_t motor, int8_t dir) {
   digitalWrite(cfg::PINS[motor - 1].in2, in2 ? HIGH : LOW);
   active_[motor - 1] = true;
   update_stby();
-  ledcWrite(pwm_channel(motor), cfg::PWM_DUTY_OF_MOTOR[motor - 1]);
+  ledcWrite(pwm_channel(motor), duty);
 }
 
 void Tb6612Driver::coast(uint8_t motor) {

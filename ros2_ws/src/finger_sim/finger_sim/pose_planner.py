@@ -53,6 +53,7 @@ class PosePlanner(Node):
         self.declare_parameter("mode", "headless")  # headless | image | window
         self.declare_parameter("rate_hz", 15.0)
         self.declare_parameter("imu_chain", False)
+        self.declare_parameter("coordinated", False)
         self.declare_parameter("width", 960)
         self.declare_parameter("height", 720)
         p = lambda name: self.get_parameter(name).value
@@ -95,6 +96,8 @@ class PosePlanner(Node):
         self.plan_start = None
         self.queue = deque()
         self.axis = None
+        self.coordinated_axes = []
+        self.coordinated_active = False
         self.sent_at = 0.0
         self.seen_progress = False
         self.axis_target_deg = None
@@ -108,6 +111,7 @@ class PosePlanner(Node):
         self.joint_pub = self.create_publisher(
             JointState, "/finger/controller/joints", 10)
         self.imu_chain = bool(p("imu_chain"))
+        self.coordinated = bool(p("coordinated")) or self.imu_chain
         if self.imu_chain:
             self.create_subscription(JointState, "/finger/imu_chain/state", self.on_chain, 5)
         else:
@@ -231,7 +235,7 @@ class PosePlanner(Node):
         self.start_plan(target, "relative")
 
     def start_plan(self, targets, label):
-        if self.axis is not None or self.queue:
+        if self.axis is not None or self.queue or self.coordinated_active:
             self.report("rejected", f"planner busy with {self.plan_label}")
             return False, f"planner busy with {self.plan_label}"
         current = self.measured_deg()
@@ -242,12 +246,29 @@ class PosePlanner(Node):
         self.plan_label = str(label)
         self.plan_start = current
         self.finished = 0
-        self.queue = deque(
-            index for index, target in enumerate(targets) if isfinite(target))
-        if not self.queue:
+        finite_axes = [index for index, target in enumerate(targets) if isfinite(target)]
+        if not finite_axes:
             self.report("reached", "no finite axes requested")
             self.plan_targets = None
             return True, "no finite axes requested"
+        if self.coordinated:
+            pending = [i for i in finite_axes if abs(targets[i] - current[i]) > TOLERANCE_DEG]
+            if not pending:
+                self.finished = len(finite_axes)
+                self.report("reached", "all requested axes reached")
+                self.plan_targets = None
+                return True, "already at target"
+            self.coordinated_axes = list(finite_axes)
+            self.coordinated_active = True
+            self.sent_at = time.monotonic()
+            self.seen_progress = False
+            command = [float(t) if isfinite(t) else float("nan") for t in targets]
+            self.target_pub.publish(Float64MultiArray(data=command))
+            summary = " ".join(f"{NAMES[i]}={targets[i]:+.1f}°" for i in finite_axes)
+            self.report("planning", "dispatching all requested axes simultaneously")
+            self.report("dispatched", f"coordinated {summary}")
+            return True, "started"
+        self.queue = deque(finite_axes)
         self.report("planning", "dispatching axes in J1..J4 order")
         self.advance()
         return True, "started"
@@ -279,13 +300,31 @@ class PosePlanner(Node):
         self.axis_target_deg = None
 
     def on_pose_status(self, msg):
-        if self.axis is None:
+        if self.axis is None and not self.coordinated_active:
             return
         try:
             record = json.loads(msg.data)
         except ValueError:
             return
         if not isinstance(record, dict):
+            return
+        if self.coordinated_active:
+            if not self.matches_coordinated(record):
+                return
+            state = record.get("state")
+            if state in ("accepted", "arming", "tracking"):
+                self.seen_progress = True
+                return
+            if state == "reached":
+                self.finished = len(self.coordinated_axes)
+                self.coordinated_active = False
+                self.coordinated_axes = []
+                self.report("reached", "all requested axes reached")
+                self.plan_targets = None
+                return
+            if state in ("rejected", "interrupted", "incomplete", "released",
+                         "stop_requested", "stop_unconfirmed", "stopped"):
+                self.abort(f"coordinated {state}: {record.get('message', '')}")
             return
         if not self.matches_axis(record):
             return
@@ -305,6 +344,27 @@ class PosePlanner(Node):
                      "stop_requested", "stop_unconfirmed", "stopped"):
             self.abort(f"{NAMES[self.axis]} {state}: {record.get('message', '')}")
 
+    def matches_coordinated(self, record):
+        targets = record.get("target_deg")
+        if (not isinstance(targets, list) or len(targets) != len(NAMES)
+                or self.plan_targets is None):
+            return False
+        for idx in range(len(NAMES)):
+            want = self.plan_targets[idx]
+            got = targets[idx]
+            if not isfinite(want):
+                if got is not None:
+                    return False
+                continue
+            if got is None:
+                return False
+            try:
+                if abs(float(got) - float(want)) >= 1e-6:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        return True
+
     def matches_axis(self, record):
         targets = record.get("target_deg")
         if not isinstance(targets, list) or len(targets) != len(NAMES):
@@ -318,18 +378,21 @@ class PosePlanner(Node):
             return False
 
     def tick(self):
-        if self.axis is None:
+        if self.axis is None and not self.coordinated_active:
             return
         if time.monotonic() - self.sent_at <= AXIS_TIMEOUT:
             return
         self.stop_pub.publish(Bool(data=True))
-        self.abort(f"{NAMES[self.axis]} timed out after {AXIS_TIMEOUT:g} s")
+        label = "coordinated move" if self.coordinated_active else NAMES[self.axis]
+        self.abort(f"{label} timed out after {AXIS_TIMEOUT:g} s")
 
     def abort(self, message):
         self.get_logger().warn(f"pose plan aborted: {message}")
         self.stop_pub.publish(Bool(data=True))
         self.axis = None
         self.axis_target_deg = None
+        self.coordinated_active = False
+        self.coordinated_axes = []
         self.queue.clear()
         self.report("aborted", message)
         self.plan_targets = None
@@ -344,7 +407,8 @@ class PosePlanner(Node):
                 None if not isfinite(v) else float(v) for v in self.plan_targets],
             "current_deg": None if current is None else [
                 float(v) for v in current],
-            "axis": None if self.axis is None else NAMES[self.axis],
+            "axis": ("ALL" if self.coordinated_active
+                     else (None if self.axis is None else NAMES[self.axis])),
             "remaining": [NAMES[i] for i in self.queue],
             "finished": self.finished,
         }

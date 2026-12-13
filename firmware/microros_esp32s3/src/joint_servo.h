@@ -7,7 +7,8 @@
 
 struct MotorCommand {
   bool on = false;
-  int8_t dir = 1;  // motor-space direction, valid while on
+  int8_t dir = 1;      // motor-space direction, valid while on
+  float effort = 0.0f; // normalized magnitude in (0, 1], valid while on
 };
 
 enum class CommandResult : uint8_t {
@@ -33,10 +34,11 @@ class JointServo {
   const MotorCommand& motor(uint8_t joint) const { return cmd_[joint]; }
   bool armed() const { return armed_; }
   bool fault() const { return fault_; }
-  // Active joint-space drive direction (-1, 0, +1) for /finger/motors/state.
+  // Active joint-space drive effort in [-1, +1] for /finger/motors/state.
   float position(uint8_t joint) const {
     if (!cmd_[joint].on) return 0.0f;
-    return static_cast<float>(cmd_[joint].dir * cfg::JOINT_DIR_SIGN[joint]);
+    return static_cast<float>(cmd_[joint].dir * cfg::JOINT_DIR_SIGN[joint]) *
+           cmd_[joint].effort;
   }
 
  private:

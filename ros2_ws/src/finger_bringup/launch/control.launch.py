@@ -100,6 +100,11 @@ def _launch_setup(context):
     manifest = Path(value("manifest")).expanduser()
     imu_mount = Path(value("imu_mount")).expanduser()
     feedback = value("feedback")
+    control_mode = value("control_mode").strip() or ("pid" if feedback == "imu" else "segment")
+    if control_mode not in ("pid", "segment"):
+        raise RuntimeError(f"control_mode must be 'pid' or 'segment', got {control_mode!r}")
+    if control_mode == "pid" and feedback != "imu":
+        raise RuntimeError("control_mode:=pid requires feedback:=imu")
     bench = value("bench_motors") == "true"
     travel = {
         joint: (_parse_travel(f"j{joint}_travel_deg", value(f"j{joint}_travel_deg"))
@@ -134,7 +139,7 @@ def _launch_setup(context):
         if feedback == "imu":
             # Inertial feedback ignores the archived pulse trials: the motor sign
             # comes from the zero reference and the verified travel is explicit.
-            arguments.append("--imu-chain")
+            arguments += ["--imu-chain", "--control-mode", control_mode]
         else:
             for trial in trials:
                 arguments += ["--trial", str(trial)]
@@ -148,6 +153,8 @@ def _launch_setup(context):
             respawn=True, respawn_delay=2.0))
 
     pose_arguments = ["--manifest", str(manifest)]
+    if control_mode == "pid":
+        pose_arguments.append("--coordinated")
     for joint, interval in travel.items():
         if interval is not None:
             pose_arguments += ["--travel-deg", str(joint),
@@ -161,6 +168,7 @@ def _launch_setup(context):
         condition=IfCondition(LaunchConfiguration("planner")),
         parameters=[{"manifest": str(manifest),
                      "imu_chain": feedback == "imu",
+                     "coordinated": control_mode == "pid",
                      "mode": value("planner_mode"),
                      "rate_hz": 15.0}]))
     return nodes
@@ -194,6 +202,11 @@ def generate_launch_description():
             description=(
                 "imu = pure IMU chain (no camera/tags); "
                 "vision = legacy AprilTag/IMU fusion from real.launch.py")),
+        DeclareLaunchArgument(
+            "control_mode", default_value="", choices=["", "pid", "segment"],
+            description=(
+                "empty = pid for feedback:=imu and segment for feedback:=vision; "
+                "pid runs continuous 50 Hz PID with simultaneous 4-axis coordination")),
         DeclareLaunchArgument(
             "bench_motors", default_value="false", choices=["false", "true"],
             description="opt in to the operator-confirmed travel for all four bench axes"),

@@ -37,13 +37,15 @@ class Move:
     start_deg: list[float | None]
     delta_deg: list[float | None]
     deadline: float
+    streaming: bool = False
 
 
 class PoseController(Node):
-    def __init__(self, travel, joint_names=NAMES):
+    def __init__(self, travel, joint_names=NAMES, *, coordinated=False):
         super().__init__("pose_controller")
         self.travel = travel
         self.joint_names = list(joint_names)
+        self.coordinated = bool(coordinated)
         self.active = None
         self.last_id = 0
         self.results = {}
@@ -76,6 +78,7 @@ class PoseController(Node):
             self.create_subscription(Bool, f"/finger/motors/{key}",
                                      lambda msg, key=key: self.on_flag(key, msg), qos_profile_sensor_data)
         self.create_subscription(Float64MultiArray, "/finger/pose/target", self.on_target, 10)
+        self.create_subscription(Float64MultiArray, "/finger/pose/stream", self.on_stream, 10)
         self.create_subscription(Bool, "/finger/pose/stop", self.on_stop, 10)
         steady = Clock(clock_type=ClockType.STEADY_TIME)
         self.create_timer(.05, self.tick, clock=steady)
@@ -134,7 +137,15 @@ class PoseController(Node):
             self.report("rejected", message, goal=pending["values"], dispatched=False)
 
     def on_target(self, msg):
-        values = list(msg.data)
+        self._handle_pose_command(list(msg.data), streaming=False)
+
+    def on_stream(self, msg):
+        if not self.coordinated:
+            self.report("rejected", "streaming requires coordinated mode")
+            return
+        self._handle_pose_command(list(msg.data), streaming=True)
+
+    def _handle_pose_command(self, values, *, streaming):
         if len(values) != len(NAMES) or not all(isnan(v) or isfinite(v) for v in values):
             self.report("rejected", "requires four finite absolute angles in degrees, or NaN to skip an axis")
             return
@@ -145,6 +156,8 @@ class PoseController(Node):
             self.report("rejected", "operator STOP is in progress", goal=values, dispatched=False)
             return
         if self.pending_arm is not None:
+            if streaming:
+                return
             self.report("rejected", "motor arm request is already pending",
                         goal=values, dispatched=False)
             return
@@ -162,13 +175,28 @@ class PoseController(Node):
             state = "latched" if (row := self.flags.get("fault")) is not None and row[1] else "stale"
             self.report("rejected", f"motor fault status is {state}", goal=values, dispatched=False)
             return
+        if streaming and self.active is not None and self.active.streaming and self.flag_is("armed", True):
+            start, delta = plan
+            self.active.setpoints.position = [radians(v) for v in values]
+            self.active.goal_deg = values
+            self.active.start_deg = start
+            self.active.delta_deg = delta
+            self.active.deadline = time.monotonic() + MOVE_TIMEOUT
+            self.results = {name: {"state": "skipped"} for name, v in zip(NAMES, values) if isnan(v)}
+            self.setpoints.publish(self._build_setpoint())
+            return
         if self.flag_is("armed", True):
-            self.dispatch(values, plan)
+            self.dispatch(values, plan, streaming=streaming)
             return
         if not self.flag_is("armed", False):
             self.report("rejected", "motor arm status is stale", goal=values, dispatched=False)
             return
-        self.pending_arm = {"values": values, "deadline": time.monotonic() + ARM_TIMEOUT, "sent": None}
+        self.pending_arm = {
+            "values": values,
+            "deadline": time.monotonic() + ARM_TIMEOUT,
+            "sent": None,
+            "streaming": streaming,
+        }
         self.report("arming", "arming the motors for the requested pose")
 
     def travel_error(self, values):
@@ -184,20 +212,28 @@ class PoseController(Node):
         return None
 
     def _build_setpoint(self):
-        current = self._current_axis()
-        msg = JointState(
-            name=self.joint_names,
-            position=[value if name == current else NAN
-                      for name, value in zip(self.joint_names, self.active.setpoints.position)])
+        if self.coordinated:
+            position = [
+                value if name not in self.results else NAN
+                for name, value in zip(self.joint_names, self.active.setpoints.position)
+            ]
+        else:
+            current = self._current_axis()
+            position = [
+                value if name == current else NAN
+                for name, value in zip(self.joint_names, self.active.setpoints.position)
+            ]
+        msg = JointState(name=self.joint_names, position=position)
+        msg.header.frame_id = "stream" if self.active.streaming else ""
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(self.last_id, NS)
         return msg
 
-    def dispatch(self, values, plan):
+    def dispatch(self, values, plan, *, streaming=False):
         start, delta = plan
         self.last_id = max(time.time_ns(), self.last_id + 1)
         targets = JointState(name=self.joint_names, position=[radians(v) for v in values])
         targets.header.stamp.sec, targets.header.stamp.nanosec = divmod(self.last_id, NS)
-        self.active = Move(targets, values, start, delta, time.monotonic() + MOVE_TIMEOUT)
+        self.active = Move(targets, values, start, delta, time.monotonic() + MOVE_TIMEOUT, streaming=streaming)
         self.results = {name: {"state": "skipped"} for name, v in zip(NAMES, values) if isnan(v)}
         self.setpoints.publish(self._build_setpoint())
         self.report("accepted")
@@ -268,7 +304,7 @@ class PoseController(Node):
             self.cancel_arm(error)
             return
         self.pending_arm = None
-        self.dispatch(pending["values"], plan)
+        self.dispatch(pending["values"], plan, streaming=bool(pending.get("streaming", False)))
 
     def on_joint_status(self, name, msg):
         if self.active is None:
@@ -449,6 +485,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--manifest", type=Path, help="simplified CAD model manifest")
     p.add_argument("--travel-deg", nargs=3, action="append", default=[], metavar=("JOINT", "LOW", "HIGH"))
+    p.add_argument("--coordinated", action="store_true",
+                   help="dispatch all finite axes simultaneously instead of J1..J4 sequentially")
     args = p.parse_args(remove_ros_args(args=sys.argv)[1:])
     travel = [None] * len(NAMES)
     for joint, low, high in args.travel_deg:
@@ -469,7 +507,7 @@ def main():
         if list(joint_names) != NAMES:
             p.error(f"joint manifest must list {', '.join(NAMES)} in order")
     rclpy.init()
-    node = PoseController(travel, joint_names=joint_names)
+    node = PoseController(travel, joint_names=joint_names, coordinated=args.coordinated)
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):

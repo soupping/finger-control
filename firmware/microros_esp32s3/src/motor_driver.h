@@ -13,8 +13,10 @@ class Tb6612Driver {
   // attached at duty 0.
   void begin();
 
-  // Energize motor 1..4 in the given direction (+1/-1) at cfg::PWM_DUTY.
+  // Energize motor 1..4 in the given direction (+1/-1) at explicit PWM duty (1..255)
+  // or cfg::PWM_DUTY_OF_MOTOR[motor-1].
   void drive(uint8_t motor, int8_t dir);
+  void drive(uint8_t motor, int8_t dir, uint8_t duty);
 
   // Release one motor (PWM 0, IN low, STBY low when the chip is idle).
   void coast(uint8_t motor);
