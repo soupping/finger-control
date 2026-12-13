@@ -73,6 +73,78 @@ def _validated(observation):
     return _Hand(observation, side, tuple(image[0][:2]), center, width)
 
 
+def _point_segment_distance(px: float, py: float,
+                            ax: float, ay: float,
+                            bx: float, by: float) -> float:
+    dx = bx - ax
+    dy = by - ay
+    len_sq = dx * dx + dy * dy
+    if len_sq <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / len_sq))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def five_finger_palm_ready(observation: HandObservation,
+                           min_palm_span_m: float = 0.015) -> bool:
+    """Return True when all 5 fingers & palm arch provide a stable 3D base."""
+    hand = _validated(observation)
+    if hand is None:
+        return False
+    world = hand.observation.world_landmarks
+    if math.dist(world[5], world[17]) < min_palm_span_m:
+        return False
+    if math.dist(world[0], world[9]) < min_palm_span_m:
+        return False
+    for finger, joints in FINGER_JOINTS.items():
+        if any(math.dist(world[a], world[b]) < 1e-5
+               for a, b in zip(joints, joints[1:])):
+            return False
+        try:
+            angles = finger_angles(world, finger)
+        except (ValueError, OverflowError):
+            return False
+        if not all(math.isfinite(v) for v in (
+                angles.mcp, angles.abduction, angles.pip, angles.dip)):
+            return False
+    return True
+
+
+def pick_finger_at(observations: list[HandObservation],
+                   norm_x: float,
+                   norm_y: float,
+                   *,
+                   hand: str | None = None,
+                   max_dist: float = 0.06) -> tuple[str, str] | None:
+    """Pick the closest `(handedness, finger)` near `(norm_x, norm_y)` in [0, 1]."""
+    if not (math.isfinite(norm_x) and math.isfinite(norm_y)
+            and math.isfinite(max_dist) and max_dist > 0):
+        return None
+    side_filter = None if hand is None else hand.title()
+    best_dist = max_dist
+    best_match: tuple[str, str] | None = None
+    for observation in observations:
+        validated = _validated(observation)
+        if validated is None:
+            continue
+        if side_filter is not None and validated.side != side_filter:
+            continue
+        image = validated.observation.image_landmarks
+        for finger, joints in FINGER_JOINTS.items():
+            dist = min(
+                _point_segment_distance(
+                    norm_x, norm_y,
+                    image[a][0], image[a][1],
+                    image[b][0], image[b][1],
+                )
+                for a, b in zip(joints, joints[1:])
+            )
+            if dist <= best_dist:
+                best_dist = dist
+                best_match = (validated.side, finger)
+    return best_match
+
+
 def _unique_finger(hand):
     """Reject partially open poses as well as multiple fully extended digits.
 
@@ -312,3 +384,47 @@ class FingerSelector:
         else:
             self._wave(hand, now_s)
         return self._frame(hand.observation if self._state == "locked" else None)
+
+    def select(self,
+               observations: list[HandObservation],
+               handedness: str,
+               finger: str,
+               now_s: float) -> SelectionFrame:
+        """Directly lock a chosen `(handedness, finger)` (e.g. from overlay click)."""
+        if not math.isfinite(now_s):
+            raise ValueError("Selection time must be finite")
+        if self._last_now is not None and now_s < self._last_now:
+            raise ValueError("Selection time must be nondecreasing")
+        side = handedness.title()
+        if side not in ("Left", "Right"):
+            raise ValueError(f"Unsupported handedness: {handedness!r}")
+        if finger not in FINGER_JOINTS:
+            raise ValueError(f"Unsupported finger: {finger!r}")
+        if self.hand is not None and side != self.hand:
+            raise ValueError(f"Requested hand {side!r} violates hand filter {self.hand!r}")
+        self._last_now = now_s
+        matches = []
+        for observation in observations:
+            validated = _validated(observation)
+            if validated is not None and validated.side == side:
+                matches.append(validated)
+        if len(matches) != 1:
+            self._clear()
+            return self._frame()
+        target = matches[0]
+        try:
+            angles = finger_angles(target.observation.world_landmarks, finger)
+            valid = all(math.isfinite(v) for v in (
+                angles.mcp, angles.abduction, angles.pip, angles.dip))
+        except (ValueError, OverflowError):
+            valid = False
+        if not valid:
+            self._clear()
+            return self._frame()
+        self._clear()
+        self._state = "locked"
+        self._track = target
+        self._finger = finger
+        self._seen_at = now_s
+        self._candidate_since = now_s
+        return self._frame(target.observation)

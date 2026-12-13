@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import shlex
 import shutil
 import subprocess
@@ -25,8 +26,13 @@ import time
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from finger_selection import FingerSelector, HandObservation
-from hand_simulation import FINGER_JOINTS, FingerMapper, finger_angles
+from finger_selection import (
+    FingerSelector,
+    HandObservation,
+    five_finger_palm_ready,
+    pick_finger_at,
+)
+from hand_simulation import FINGER_JOINTS, RobotLinkageMapper
 from simulation.finger_sim.model import load_mujoco_model
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -141,6 +147,85 @@ def parse_imu_relay_line(line: str) -> dict | None:
     return obj if isinstance(obj, dict) and "type" in obj else None
 
 
+class PoseTrackingController:
+    """Pure state machine for idle / single-shot / continuous pose dispatch."""
+
+    def __init__(self, stream_hz: float = 15.0):
+        if not math.isfinite(stream_hz) or stream_hz <= 0.0:
+            raise ValueError("stream_hz must be positive and finite")
+        self.mode = "idle"  # "idle" | "single" | "continuous"
+        self._period = 1.0 / float(stream_hz)
+        self._last_send_s = -math.inf
+        self._streaming_active = False
+
+    def set_mode(self, mode: str) -> list[dict]:
+        if mode not in ("idle", "single", "continuous"):
+            raise ValueError(f"Unsupported tracking mode: {mode!r}")
+        cmds: list[dict] = []
+        if self._streaming_active and mode != "continuous":
+            self._streaming_active = False
+            cmds.append({"cmd": "release"})
+        self.mode = mode
+        if mode != "continuous":
+            self._last_send_s = -math.inf
+        return cmds
+
+    def trigger_single(
+        self, telemetry: CameraTelemetry | None
+    ) -> tuple[list[dict], str, tuple[float, float, float, float] | None]:
+        """Capture one valid pose from telemetry and dispatch a single /finger/pose/target move."""
+        cmds = self.set_mode("single")
+        if telemetry is None:
+            return cmds, "无相机画面，无法单次捕获", None
+        if telemetry.selection_state == "locked" and telemetry.target_deg is not None:
+            deg = telemetry.target_deg
+            label = f"{telemetry.handedness or ''} {telemetry.finger or ''}".strip()
+        elif telemetry.preview_deg is not None:
+            deg = telemetry.preview_deg
+            label = f"{telemetry.handedness or ''} {telemetry.finger or 'index'}(预览)".strip()
+        else:
+            return cmds, "需五指完整入镜并识别有效姿态后再点击单次捕获", None
+        if len(deg) != 4 or not all(math.isfinite(v) for v in deg):
+            return cmds, "当前姿态含无效数值，取消下发", None
+        vals = [round(float(v), 3) for v in deg]
+        cmds.append({"cmd": "target", "deg": vals})
+        msg = (
+            f"单次捕获下发 ({label}): "
+            f"[{vals[0]:+.1f}, {vals[1]:+.1f}, {vals[2]:+.1f}, {vals[3]:+.1f}]°"
+        )
+        return cmds, msg, tuple(vals)
+
+    def on_telemetry(self, telemetry: CameraTelemetry | None, now_s: float) -> dict | None:
+        """Emit /finger/pose/stream updates or immediate release when in continuous mode."""
+        if self.mode != "continuous":
+            return None
+        ready = (
+            telemetry is not None
+            and telemetry.selection_state == "locked"
+            and telemetry.target_deg is not None
+            and telemetry.palm_ok
+            and len(telemetry.target_deg) == 4
+            and all(math.isfinite(v) for v in telemetry.target_deg)
+        )
+        if not ready:
+            if self._streaming_active:
+                self._streaming_active = False
+                return {"cmd": "release"}
+            return None
+        if not self._streaming_active or (now_s - self._last_send_s >= self._period):
+            self._streaming_active = True
+            self._last_send_s = now_s
+            assert telemetry is not None and telemetry.target_deg is not None
+            return {"cmd": "stream", "deg": [round(float(v), 3) for v in telemetry.target_deg]}
+        return None
+
+    def emergency_stop(self) -> list[dict]:
+        self._streaming_active = False
+        self._last_send_s = -math.inf
+        self.mode = "idle"
+        return [{"cmd": "stop"}]
+
+
 def hand_observations_from_result(result) -> list[HandObservation]:
     observations: list[HandObservation] = []
     for image_points, world_points, categories in zip(
@@ -180,6 +265,11 @@ def draw_hand_skeleton(
             ]
             for a, b in PALM_CONNECTIONS:
                 cv2.line(frame_bgr, pts[a], pts[b], PALM_COLOR_BGR, line_w, cv2.LINE_AA)
+            # Subtle 5-finger palm arch fill edge (1-5-9-13-17) to emphasize 5-finger base frame
+            palm_ok = five_finger_palm_ready(obs)
+            arch_color = (115, 220, 175) if palm_ok else (110, 130, 180)
+            for a, b in ((1, 5), (5, 9), (9, 13), (13, 17)):
+                cv2.line(frame_bgr, pts[a], pts[b], arch_color, max(1, line_w - 1), cv2.LINE_AA)
             for fname, edges in FINGER_CONNECTIONS.items():
                 color = FINGER_COLORS_BGR[fname]
                 for a, b in edges:
@@ -200,15 +290,17 @@ def draw_hand_skeleton(
                     color = FINGER_COLORS_BGR["pinky"]
                 cv2.circle(frame_bgr, pt, dot_r + 1, (20, 20, 24), -1, cv2.LINE_AA)
                 cv2.circle(frame_bgr, pt, dot_r, color, -1, cv2.LINE_AA)
-            # Handedness tag near wrist
+                if idx in (4, 8, 12, 16, 20):
+                    cv2.circle(frame_bgr, pt, dot_r + 3, color, 1, cv2.LINE_AA)
+            # Handedness + 5-finger palm-base readiness tag near wrist
             wx, wy = pts[0]
-            label = obs.handedness
-            tx = max(8, min(width - 80, wx - 20))
+            label = f"{obs.handedness} {'5F-OK' if palm_ok else 'no-5F'}"
+            tx = max(8, min(width - 110, wx - 25))
             ty = max(24, min(height - 10, wy + 24))
             cv2.putText(frame_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55 * scale, (15, 15, 18), 3, cv2.LINE_AA)
+                        0.50 * scale, (15, 15, 18), 3, cv2.LINE_AA)
             cv2.putText(frame_bgr, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55 * scale, (245, 248, 255), 1, cv2.LINE_AA)
+                        0.50 * scale, (145, 245, 185) if palm_ok else (225, 205, 160), 1, cv2.LINE_AA)
 
     # Highlight candidate / locked finger chain
     if selection is not None and selection.observation is not None and selection.finger is not None:
@@ -318,6 +410,10 @@ class CameraTelemetry:
     preview_deg: tuple[float, float, float, float] | None
     raw_angles_deg: tuple[float, float, float, float] | None
     source_label: str
+    palm_ok: bool = False
+    clamped_axes: tuple[bool, bool, bool, bool] = (False, False, False, False)
+    observations: tuple[HandObservation, ...] = ()
+    zero_calibrated: bool = False
 
 
 class CameraWorker(QtCore.QThread):
@@ -335,6 +431,10 @@ class CameraWorker(QtCore.QThread):
         self._stop_evt = threading.Event()
         self._reconnect_evt = threading.Event()
         self._reset_selector = False
+        self._calibrate_zero = False
+        self._clear_zero = False
+        self._pending_click: tuple[float, float] | None = None
+        self._pending_finger: tuple[str | None, str] | None = None
         self._show_skeleton = True
         self._mirror = False
         self._rotate_deg = int(rotate_deg) % 360
@@ -354,6 +454,29 @@ class CameraWorker(QtCore.QThread):
     def request_reset_selection(self) -> None:
         with self._lock:
             self._reset_selector = True
+            self._clear_zero = True
+            self._pending_click = None
+            self._pending_finger = None
+
+    def request_calibrate_zero(self) -> None:
+        with self._lock:
+            self._calibrate_zero = True
+            self._clear_zero = False
+
+    def request_clear_zero(self) -> None:
+        with self._lock:
+            self._clear_zero = True
+            self._calibrate_zero = False
+
+    def request_select_at(self, norm_x: float, norm_y: float) -> None:
+        with self._lock:
+            self._pending_click = (float(norm_x), float(norm_y))
+            self._pending_finger = None
+
+    def request_select_finger(self, finger: str, handedness: str | None = None) -> None:
+        with self._lock:
+            self._pending_finger = (handedness, str(finger))
+            self._pending_click = None
 
     def set_source(self, source: str) -> None:
         with self._lock:
@@ -376,12 +499,8 @@ class CameraWorker(QtCore.QThread):
             self.status_changed.emit(f"缺少模型文件: {self._model_path}", False)
             return
 
-        try:
-            mapper = FingerMapper.from_scene(self._scene_path)
-        except Exception as exc:  # noqa: BLE001
-            self.status_changed.emit(f"无法读取场景配置: {exc}", False)
-            return
-
+        mapper = RobotLinkageMapper()
+        preview_mapper = RobotLinkageMapper()
         selector = FingerSelector(hand=self._hand_filter)
         vision = mp.tasks.vision
         options = vision.HandLandmarkerOptions(
@@ -439,7 +558,15 @@ class CameraWorker(QtCore.QThread):
                             mirror = self._mirror
                             show_skel = self._show_skeleton
                             do_reset = self._reset_selector
+                            do_zero = self._calibrate_zero
+                            do_clear_zero = self._clear_zero
+                            pending_click = self._pending_click
+                            pending_finger = self._pending_finger
                             self._reset_selector = False
+                            self._calibrate_zero = False
+                            self._clear_zero = False
+                            self._pending_click = None
+                            self._pending_finger = None
 
                         if rotate_deg:
                             frame = rotate_frame(cv2, frame, rotate_deg)
@@ -447,37 +574,109 @@ class CameraWorker(QtCore.QThread):
                             frame = cv2.flip(frame, 1)
                         if do_reset:
                             selector.reset()
+                            mapper.reset(clear_zero=True)
+                            preview_mapper.reset(clear_zero=True)
+                        elif do_clear_zero:
+                            mapper.clear_zero()
+                            preview_mapper.clear_zero()
 
                         now_ms = (time.monotonic_ns() - started_ns) // 1_000_000
                         timestamp_ms = max(last_timestamp_ms + 1, now_ms)
                         last_timestamp_ms = timestamp_ms
+                        now_s = timestamp_ms / 1000.0
 
                         rgb_for_mp = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_for_mp)
                         result = landmarker.detect_for_video(mp_img, timestamp_ms)
                         observations = hand_observations_from_result(result)
-                        selection = selector.update(observations, timestamp_ms / 1000.0)
+
+                        if pending_click is not None:
+                            hit = pick_finger_at(
+                                observations, pending_click[0], pending_click[1],
+                                hand=self._hand_filter,
+                            )
+                            if hit is not None:
+                                selection = selector.select(observations, hit[0], hit[1], now_s)
+                                mapper.reset()
+                            else:
+                                selection = selector.update(observations, now_s)
+                        elif pending_finger is not None:
+                            req_hand, req_finger = pending_finger
+                            target_hand = req_hand or self._hand_filter
+                            if target_hand is None and observations:
+                                target_hand = observations[0].handedness
+                            if target_hand is not None and observations:
+                                selection = selector.select(observations, target_hand, req_finger, now_s)
+                                mapper.reset()
+                            else:
+                                selection = selector.update(observations, now_s)
+                        else:
+                            selection = selector.update(observations, now_s)
+                            if selection.state == "searching":
+                                mapper.reset()
 
                         target_deg = None
-                        raw_angles = None
-                        if selection.state == "locked" and selection.observation is not None and selection.finger:
-                            try:
-                                fa = finger_angles(selection.observation.world_landmarks, selection.finger)
-                                raw_angles = (fa.mcp, fa.abduction, fa.pip, fa.dip)
-                                target_deg = mapper.targets(fa)
-                            except ValueError:
-                                target_deg = None
-
                         preview_deg = None
-                        if target_deg is None and observations:
-                            # Show live index-finger preview when not yet locked
+                        raw_angles = None
+                        clamped_axes = (False, False, False, False)
+                        palm_ok = False
+
+                        if selection.state == "locked" and selection.observation is not None and selection.finger:
+                            palm_ok = five_finger_palm_ready(selection.observation)
+                            if palm_ok:
+                                try:
+                                    mapped = mapper.map_landmarks(
+                                        selection.observation.world_landmarks,
+                                        selection.observation.handedness,
+                                        selection.finger,
+                                        now_s,
+                                    )
+                                    if do_zero:
+                                        z_off = mapper.calibrate_zero()
+                                        if z_off is not None:
+                                            preview_mapper.set_zero_offset(z_off)
+                                            mapped = mapper.map_landmarks(
+                                                selection.observation.world_landmarks,
+                                                selection.observation.handedness,
+                                                selection.finger,
+                                                now_s,
+                                            )
+                                    target_deg = mapped.bench_deg
+                                    ra = mapped.raw_angles
+                                    raw_angles = (ra.mcp, ra.abduction, ra.pip, ra.dip)
+                                    clamped_axes = mapped.clamped_axes
+                                except ValueError:
+                                    target_deg = None
+                        elif observations:
+                            obs0 = observations[0]
+                            palm_ok = five_finger_palm_ready(obs0)
                             preview_finger = selection.finger or "index"
-                            try:
-                                fa = finger_angles(observations[0].world_landmarks, preview_finger)
-                                raw_angles = (fa.mcp, fa.abduction, fa.pip, fa.dip)
-                                preview_deg = mapper.targets(fa)
-                            except ValueError:
-                                pass
+                            if palm_ok:
+                                try:
+                                    mapped = preview_mapper.map_landmarks(
+                                        obs0.world_landmarks,
+                                        obs0.handedness,
+                                        preview_finger,
+                                        now_s,
+                                    )
+                                    if do_zero:
+                                        z_off = preview_mapper.calibrate_zero()
+                                        if z_off is not None:
+                                            mapper.set_zero_offset(z_off)
+                                            mapped = preview_mapper.map_landmarks(
+                                                obs0.world_landmarks,
+                                                obs0.handedness,
+                                                preview_finger,
+                                                now_s,
+                                            )
+                                    preview_deg = mapped.bench_deg
+                                    ra = mapped.raw_angles
+                                    raw_angles = (ra.mcp, ra.abduction, ra.pip, ra.dip)
+                                    clamped_axes = mapped.clamped_axes
+                                except ValueError:
+                                    pass
+                        else:
+                            preview_mapper.reset()
 
                         draw_hand_skeleton(
                             cv2, frame, observations, selection, target_deg, show_skeleton=show_skel
@@ -509,6 +708,10 @@ class CameraWorker(QtCore.QThread):
                             preview_deg=preview_deg,
                             raw_angles_deg=raw_angles,
                             source_label=src_str,
+                            palm_ok=palm_ok,
+                            clamped_axes=clamped_axes,
+                            observations=tuple(observations),
+                            zero_calibrated=any(abs(v) > 1e-6 for v in mapper.zero_offset_deg),
                         )
                         self.frame_ready.emit(qimg, tel)
                 finally:
@@ -713,10 +916,196 @@ class ImuWorker(QtCore.QThread):
             self._reconnect_evt.wait(2.0)
 
 
+class PoseCommandWorker(QtCore.QThread):
+    """Send single-shot (/finger/pose/target) and continuous (/finger/pose/stream) commands."""
+
+    reply_ready = QtCore.Signal(dict)
+    status_changed = QtCore.Signal(str, bool)
+
+    def __init__(
+        self,
+        mode: str = "ssh",
+        ssh_host: str = "finger-ros",
+        ros_domain_id: int = 42,
+        rmw: str = "rmw_fastrtps_cpp",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._mode = mode
+        self._ssh_host = ssh_host
+        self._ros_domain_id = ros_domain_id
+        self._rmw = rmw
+        self._stop_evt = threading.Event()
+        self._reconnect_evt = threading.Event()
+        self._queue: queue.Queue[dict] = queue.Queue()
+        self._proc: subprocess.Popen | None = None
+        self._proc_lock = threading.Lock()
+
+    def send_command(self, payload: dict) -> None:
+        # Collapse queued redundant stream updates so latest pose always wins without backlog.
+        if payload.get("cmd") == "stream":
+            drained: list[dict] = []
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                    if item.get("cmd") != "stream":
+                        drained.append(item)
+                except queue.Empty:
+                    break
+            for item in drained:
+                self._queue.put(item)
+        self._queue.put(payload)
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        self._reconnect_evt.set()
+        self._queue.put({"cmd": "__shutdown__"})
+        self._terminate_proc()
+
+    def _terminate_proc(self) -> None:
+        with self._proc_lock:
+            proc = self._proc
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except OSError:
+            pass
+
+    def _build_command(self) -> list[str]:
+        if self._mode == "ssh":
+            remote = (
+                f"export ROS_DOMAIN_ID={int(self._ros_domain_id)} "
+                f"RMW_IMPLEMENTATION={shlex.quote(self._rmw)} && "
+                "source /ws/ros2_ws/install/setup.bash && "
+                "exec python3 -u /ws/tools/pose_command_relay.py --exit-on-stdin-eof"
+            )
+            return [
+                "ssh", "-T",
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=5",
+                "-o", "ServerAliveInterval=5",
+                "-o", "ServerAliveCountMax=2",
+                self._ssh_host,
+                remote,
+            ]
+        return [
+            sys.executable, "-u", str(ROOT_DIR / "tools" / "pose_command_relay.py"),
+            "--exit-on-stdin-eof",
+        ]
+
+    def _run_mock(self) -> None:
+        self.status_changed.emit("机械手指令通道: mock 模拟就绪", True)
+        while not self._stop_evt.is_set():
+            try:
+                item = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if item.get("cmd") == "__shutdown__":
+                break
+            self.reply_ready.emit({"type": "cmd_ack", "mock": True, **item})
+
+    def run(self) -> None:
+        if self._mode == "mock":
+            self._run_mock()
+            return
+
+        label = f"SSH({self._ssh_host})" if self._mode == "ssh" else "本地 ROS 2"
+        while not self._stop_evt.is_set():
+            self._reconnect_evt.clear()
+            self.status_changed.emit(f"正在连接指令通道 {label}...", False)
+            try:
+                proc = subprocess.Popen(
+                    self._build_command(),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                )
+            except OSError as exc:
+                self.status_changed.emit(f"指令通道启动失败: {exc}", False)
+                self._reconnect_evt.wait(2.0)
+                continue
+
+            with self._proc_lock:
+                self._proc = proc
+
+            def _read_stdout(pipe):
+                try:
+                    for line in pipe:
+                        if self._stop_evt.is_set() or self._reconnect_evt.is_set():
+                            break
+                        msg = parse_imu_relay_line(line)
+                        if msg is None:
+                            continue
+                        if msg.get("type") == "cmd_ready":
+                            self.status_changed.emit(f"指令通道已连接 ({label})", True)
+                        else:
+                            self.reply_ready.emit(msg)
+                except OSError:
+                    pass
+
+            reader = threading.Thread(target=_read_stdout, args=(proc.stdout,), daemon=True)
+            reader.start()
+
+            try:
+                assert proc.stdin is not None
+                while not self._stop_evt.is_set() and not self._reconnect_evt.is_set():
+                    if proc.poll() is not None:
+                        break
+                    try:
+                        item = self._queue.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
+                    if item.get("cmd") == "__shutdown__":
+                        break
+                    proc.stdin.write(json.dumps(item, allow_nan=False) + "\n")
+                    proc.stdin.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                reader.join(timeout=1.0)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                with self._proc_lock:
+                    self._proc = None
+
+            if not self._stop_evt.is_set():
+                self.status_changed.emit(f"指令通道 {label} 已断开，2 秒后重连...", False)
+                self._reconnect_evt.wait(2.0)
+
+
 # --------------------------------------------------------------- custom widgets
 
 class VideoViewport(QtWidgets.QWidget):
-    """Hardware-accelerated-feel aspect-preserving camera viewport with HUD badge."""
+    """Aspect-preserving camera viewport with clickable 5-finger skeleton overlay."""
+
+    finger_clicked = QtCore.Signal(float, float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -725,10 +1114,14 @@ class VideoViewport(QtWidgets.QWidget):
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Expanding,
         )
+        self.setMouseTracking(True)
+        self.setToolTip("保持五指在画面内建立手掌基座；左键直接点击叠加骨骼上的手指即可锁定")
         self._pixmap: QtGui.QPixmap | None = None
         self._status_text = "等待手机摄像头视频流..."
         self._status_ok = False
         self._telemetry: CameraTelemetry | None = None
+        self._image_rect = QtCore.QRectF()
+        self._hover_hit: tuple[str, str] | None = None
 
     def set_frame(self, image: QtGui.QImage, telemetry: CameraTelemetry) -> None:
         self._pixmap = QtGui.QPixmap.fromImage(image)
@@ -739,6 +1132,41 @@ class VideoViewport(QtWidgets.QWidget):
         self._status_text = text
         self._status_ok = ok
         self.update()
+
+    def _widget_to_norm(self, pos: QtCore.QPointF) -> tuple[float, float] | None:
+        r = self._image_rect
+        if r.width() <= 1.0 or r.height() <= 1.0 or not r.contains(pos):
+            return None
+        return ((pos.x() - r.x()) / r.width(), (pos.y() - r.y()) / r.height())
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802
+        hit: tuple[str, str] | None = None
+        pt = self._widget_to_norm(event.position())
+        if pt is not None and self._telemetry is not None and self._telemetry.observations:
+            hit = pick_finger_at(list(self._telemetry.observations), pt[0], pt[1])
+        if hit != self._hover_hit:
+            self._hover_hit = hit
+            self.setCursor(
+                QtCore.Qt.CursorShape.PointingHandCursor
+                if hit is not None
+                else QtCore.Qt.CursorShape.ArrowCursor
+            )
+            self.update()
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:  # noqa: N802
+        if self._hover_hit is not None:
+            self._hover_hit = None
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+            self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            pt = self._widget_to_norm(event.position())
+            if pt is not None:
+                self.finger_clicked.emit(pt[0], pt[1])
+                return
+        super().mousePressEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QtGui.QPainter(self)
@@ -755,8 +1183,11 @@ class VideoViewport(QtWidgets.QWidget):
             )
             x = (rect.width() - scaled.width()) // 2
             y = (rect.height() - scaled.height()) // 2
+            self._image_rect = QtCore.QRectF(x, y, scaled.width(), scaled.height())
             painter.drawPixmap(x, y, scaled)
+            self._draw_hover_overlay(painter)
         else:
+            self._image_rect = QtCore.QRectF()
             painter.setPen(QtGui.QColor(160, 170, 185))
             font = painter.font()
             font.setPointSize(11)
@@ -767,17 +1198,52 @@ class VideoViewport(QtWidgets.QWidget):
         self._draw_hud(painter)
         painter.end()
 
+    def _draw_hover_overlay(self, painter: QtGui.QPainter) -> None:
+        if self._hover_hit is None or self._telemetry is None:
+            return
+        r = self._image_rect
+        if r.width() <= 1.0 or r.height() <= 1.0:
+            return
+        target_side, target_finger = self._hover_hit
+        for obs in self._telemetry.observations:
+            if obs.handedness.title() != target_side:
+                continue
+            pts = [
+                QtCore.QPointF(
+                    r.x() + obs.image_landmarks[idx][0] * r.width(),
+                    r.y() + obs.image_landmarks[idx][1] * r.height(),
+                )
+                for idx in FINGER_JOINTS[target_finger]
+            ]
+            pen = QtGui.QPen(QtGui.QColor(255, 220, 75, 235), 4.0)
+            pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            for a, b in zip(pts, pts[1:]):
+                painter.drawLine(a, b)
+            painter.setBrush(QtGui.QColor(255, 225, 90, 230))
+            for pt in pts:
+                painter.drawEllipse(pt, 5.5, 5.5)
+            tip = pts[-1]
+            painter.setPen(QtGui.QColor(255, 238, 150))
+            painter.drawText(
+                QtCore.QPointF(tip.x() + 10, tip.y() - 8),
+                f"点击选择 {target_side} {target_finger}",
+            )
+            break
+
     def _draw_hud(self, painter: QtGui.QPainter) -> None:
         tel = self._telemetry
         if tel is None:
-            title = "手机画面 · MediaPipe 骨骼"
+            title = "手机画面 · MediaPipe 五指骨骼"
             sub = self._status_text
             dot = QtGui.QColor(240, 180, 60)
         else:
+            palm_tag = "五指基座就绪" if tel.palm_ok else "请伸展五指以确立掌基座"
             state_map = {
-                "searching": "搜索中 (伸出单指左右摆动 3 次锁定)",
+                "searching": f"未选指 · 请用鼠标左键直接点击叠加层手指 ({palm_tag})",
                 "waving": f"锁定中 {tel.handedness or ''} {tel.finger or ''} ({tel.cycles}/3)",
-                "locked": f"已锁定 {tel.handedness or ''} {tel.finger or ''}",
+                "locked": f"已锁定 {tel.handedness or ''} {tel.finger or ''} · {palm_tag}",
+                "lost": f"手部短暂丢失 ({tel.handedness or ''} {tel.finger or ''}) · 可重拍或重选",
             }
             state_cn = state_map.get(tel.selection_state, tel.selection_state)
             title = f"手机画面 ({tel.width}×{tel.height} @ {tel.fps:.1f} FPS) · 手数: {tel.hand_count}"
@@ -1090,78 +1556,137 @@ class MuJoCoViewport(QtWidgets.QWidget):
 
 DARK_STYLESHEET = """
 QMainWindow, QWidget {
-    background-color: #13161c;
-    color: #e6ebf2;
+    background-color: #101010;
+    color: #f2f2f2;
     font-size: 12px;
 }
+QFrame#TopBar {
+    background-color: #161616;
+    border-bottom: 1px solid #2f2f2f;
+}
+QFrame#TopBar QLabel {
+    background-color: transparent;
+}
+QLabel#BrandLogo {
+    background-color: #f2f2f2;
+    color: #101010;
+    font-size: 14px;
+    font-weight: 700;
+    border-radius: 0px;
+}
+QLabel#BrandTitle {
+    font-size: 14px;
+    font-weight: 700;
+    color: #f2f2f2;
+}
+QLabel#BrandSub {
+    font-size: 10px;
+    color: #757575;
+}
+QFrame#StatusPill {
+    background-color: #101010;
+    border: 1px solid #2f2f2f;
+    border-radius: 2px;
+}
+QFrame#StatusPill QLabel {
+    background-color: transparent;
+}
 QFrame#PanelCard {
-    background-color: #1a1f28;
-    border: 1px solid #2b3342;
-    border-radius: 8px;
+    background-color: #1a1a1a;
+    border: 1px solid #2f2f2f;
+    border-radius: 2px;
 }
 QFrame#PanelCard QLabel {
     background-color: transparent;
     border: none;
 }
-QToolBar {
-    background-color: #181c24;
-    border-bottom: 1px solid #2a3140;
-    spacing: 6px;
-    padding: 4px 8px;
+QFrame#CardHead {
+    background-color: #161616;
+    border-bottom: 1px solid #262626;
+}
+QFrame#CardAccent {
+    background-color: #f2f2f2;
+}
+QFrame#KvRow {
+    background-color: transparent;
+    border-bottom: 1px dashed #262626;
 }
 QPushButton {
-    background-color: #252c39;
-    border: 1px solid #384357;
-    border-radius: 5px;
-    padding: 4px 10px;
-    color: #e8edf5;
+    background-color: #232323;
+    border: 1px solid #2f2f2f;
+    border-radius: 2px;
+    padding: 4px 9px;
+    color: #f2f2f2;
 }
 QPushButton:hover {
-    background-color: #303a4c;
-    border-color: #4f6180;
+    background-color: #2c2c2c;
+    border-color: #a8a8a8;
 }
 QPushButton:pressed {
-    background-color: #1f2530;
+    background-color: #161616;
 }
 QPushButton:checked {
-    background-color: #235347;
-    border-color: #3db895;
-    color: #eafff7;
-}
-QLineEdit, QDoubleSpinBox {
-    background-color: #101318;
-    border: 1px solid #343e52;
-    border-radius: 5px;
-    padding: 3px 6px;
-    color: #eef3fa;
+    background-color: #f2f2f2;
+    border-color: #f2f2f2;
+    color: #101010;
+    font-weight: 600;
 }
 QPushButton#TinyBtn {
-    padding: 2px 6px;
+    padding: 2px 7px;
     font-size: 11px;
 }
+QPushButton#StopBtn {
+    background-color: #2a1717;
+    border: 1px solid #6b3434;
+    color: #d97a7a;
+    font-weight: 600;
+}
+QPushButton#StopBtn:hover {
+    background-color: #3a1f1f;
+    border-color: #d97a7a;
+}
+QLineEdit, QDoubleSpinBox {
+    background-color: #161616;
+    border: 1px solid #2f2f2f;
+    border-radius: 2px;
+    padding: 2px 5px;
+    color: #f2f2f2;
+    font-family: "JetBrains Mono", "Cascadia Code", "Fira Code", monospace;
+    font-size: 11px;
+}
+QLineEdit:focus, QDoubleSpinBox:focus {
+    border-color: #f2f2f2;
+}
 QCheckBox {
-    spacing: 5px;
-    padding: 0 4px;
+    spacing: 4px;
+    color: #a8a8a8;
+    font-size: 11px;
+    background-color: transparent;
 }
 QSplitter::handle {
-    background-color: #252c38;
-    width: 4px;
+    background-color: #262626;
+    width: 3px;
 }
 QLabel#SectionTitle {
     font-weight: 600;
-    color: #9bb4d4;
+    color: #f2f2f2;
     font-size: 12px;
 }
 QLabel#MonoVal {
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
-    font-size: 13px;
+    font-family: "JetBrains Mono", "Cascadia Code", "Fira Code", monospace;
+    font-size: 12px;
     font-weight: 600;
-    color: #f0f5fc;
+    color: #f2f2f2;
 }
 QLabel#SubMono {
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    font-family: "JetBrains Mono", "Cascadia Code", "Fira Code", monospace;
     font-size: 11px;
-    color: #93a4bc;
+    color: #a8a8a8;
+}
+QLabel#FaintMono {
+    font-family: "JetBrains Mono", "Cascadia Code", "Fira Code", monospace;
+    font-size: 10px;
+    color: #757575;
 }
 """
 
@@ -1189,8 +1714,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, args: argparse.Namespace):
         super().__init__()
         self._args = args
-        self.setWindowTitle("机械手指实时数字孪生 · 手机 MediaPipe 骨骼 & MuJoCo CAD (IMU 实测驱动)")
-        self.resize(1540, 880)
+        self.setWindowTitle("FingerControl 实验台 · MediaPipe 映射 & MuJoCo CAD 数字孪生")
+        self.resize(1280, 740)
 
         prefs = _load_ui_prefs()
         self._rotate_deg = (
@@ -1226,6 +1751,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._imu_hz = 0.0
         self._imu_conn_text = "等待连接 IMU 估计器..."
         self._imu_diag: dict[str, dict] = {}
+        self._drive_mp_preview = False
+        self._tracker = PoseTrackingController(stream_hz=15.0)
+        self._latest_cam_telemetry: CameraTelemetry | None = None
+        self._cmd_conn_text = "待机"
+        self._motor_armed: bool | None = None
+        self._motor_fault: bool | None = None
 
         self._build_ui()
         self._bind_shortcuts()
@@ -1245,6 +1776,7 @@ class MainWindow(QtWidgets.QMainWindow):
             hand_filter=args.hand,
             rotate_deg=self._rotate_deg,
         )
+        self._video_view.finger_clicked.connect(self._cam_worker.request_select_at)
         self._cam_worker.frame_ready.connect(self._on_camera_frame)
         self._cam_worker.status_changed.connect(self._on_camera_status)
         self._cam_worker.start()
@@ -1262,209 +1794,444 @@ class MainWindow(QtWidgets.QMainWindow):
         self._imu_worker.status_changed.connect(self._on_imu_status)
         self._imu_worker.start()
 
+        self._cmd_worker = PoseCommandWorker(
+            mode=args.imu_source,
+            ssh_host=args.ssh_host,
+            ros_domain_id=args.ros_domain_id,
+            rmw=args.rmw,
+        )
+        self._cmd_worker.reply_ready.connect(self._on_cmd_reply)
+        self._cmd_worker.status_changed.connect(self._on_cmd_status)
+        self._cmd_worker.start()
+
         # 30 Hz UI timer for MuJoCo rendering & IMU staleness watchdog
         self._render_timer = QtCore.QTimer(self)
         self._render_timer.setInterval(33)
         self._render_timer.timeout.connect(self._on_render_tick)
         self._render_timer.start()
 
+    @staticmethod
+    def _make_card_head(title: str) -> tuple[QtWidgets.QFrame, QtWidgets.QHBoxLayout]:
+        head = QtWidgets.QFrame()
+        head.setObjectName("CardHead")
+        head.setFixedHeight(34)
+        lay = QtWidgets.QHBoxLayout(head)
+        lay.setContentsMargins(10, 4, 10, 4)
+        lay.setSpacing(6)
+        bar = QtWidgets.QFrame()
+        bar.setObjectName("CardAccent")
+        bar.setFixedSize(2, 12)
+        lbl = QtWidgets.QLabel(title)
+        lbl.setObjectName("SectionTitle")
+        lay.addWidget(bar)
+        lay.addWidget(lbl)
+        return head, lay
+
+    @staticmethod
+    def _fixed_mono_label(
+        text: str, *, obj_name: str = "SubMono", width: int | None = None,
+        align: QtCore.Qt.AlignmentFlag = QtCore.Qt.AlignmentFlag.AlignLeft,
+    ) -> QtWidgets.QLabel:
+        lbl = QtWidgets.QLabel(text)
+        lbl.setObjectName(obj_name)
+        lbl.setAlignment(align | QtCore.Qt.AlignmentFlag.AlignVCenter)
+        if width is not None:
+            lbl.setFixedWidth(width)
+            lbl.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Fixed,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
+        else:
+            lbl.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Ignored,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
+        lbl.setFixedHeight(20)
+        return lbl
+
     def _build_ui(self) -> None:
-        # ---- Top toolbar ----
-        tb = QtWidgets.QToolBar("Controls", self)
-        tb.setMovable(False)
-        self.addToolBar(tb)
+        central = QtWidgets.QWidget(self)
+        outer = QtWidgets.QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        tb.addWidget(QtWidgets.QLabel(" 视频源: "))
+        # ---- TopBar (CARTLab flat header) ----
+        topbar = QtWidgets.QFrame(self)
+        topbar.setObjectName("TopBar")
+        topbar.setFixedHeight(44)
+        tb_lay = QtWidgets.QHBoxLayout(topbar)
+        tb_lay.setContentsMargins(12, 6, 12, 6)
+        tb_lay.setSpacing(10)
+
+        logo = QtWidgets.QLabel("⟐")
+        logo.setObjectName("BrandLogo")
+        logo.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        logo.setFixedSize(26, 26)
+        tb_lay.addWidget(logo)
+
+        brand_box = QtWidgets.QVBoxLayout()
+        brand_box.setContentsMargins(0, 0, 0, 0)
+        brand_box.setSpacing(0)
+        b_title = QtWidgets.QLabel("FingerControl 实验台")
+        b_title.setObjectName("BrandTitle")
+        b_sub = QtWidgets.QLabel("五指掌基座 · 四连杆约束 · 纯 IMU CAD 孪生")
+        b_sub.setObjectName("BrandSub")
+        brand_box.addWidget(b_title)
+        brand_box.addWidget(b_sub)
+        tb_lay.addLayout(brand_box)
+
+        pill = QtWidgets.QFrame()
+        pill.setObjectName("StatusPill")
+        pill.setFixedHeight(26)
+        pill_lay = QtWidgets.QHBoxLayout(pill)
+        pill_lay.setContentsMargins(8, 2, 10, 2)
+        pill_lay.setSpacing(6)
+        self._pill_dot = QtWidgets.QFrame()
+        self._pill_dot.setFixedSize(7, 7)
+        self._pill_dot.setStyleSheet("background-color: #d8b26a;")
+        self._lbl_top_pill = self._fixed_mono_label("ARM:-- · IMU:--", width=215)
+        pill_lay.addWidget(self._pill_dot)
+        pill_lay.addWidget(self._lbl_top_pill)
+        tb_lay.addWidget(pill)
+
+        tb_lay.addStretch(1)
+
+        self._btn_arm = QtWidgets.QPushButton("使能 ARM")
+        self._btn_arm.setObjectName("TinyBtn")
+        self._btn_arm.setToolTip("手动发送 /finger/arm true 确认或解除电机使能")
+        self._btn_arm.clicked.connect(lambda: self._cmd_worker.send_command({"cmd": "arm", "enabled": True}))
+        tb_lay.addWidget(self._btn_arm)
+
+        self._btn_disarm = QtWidgets.QPushButton("卸使能")
+        self._btn_disarm.setObjectName("TinyBtn")
+        self._btn_disarm.setToolTip("手动发送 /finger/arm false 解除电机使能")
+        self._btn_disarm.clicked.connect(lambda: self._cmd_worker.send_command({"cmd": "arm", "enabled": False}))
+        tb_lay.addWidget(self._btn_disarm)
+
+        self._btn_drive_mp = QtWidgets.QPushButton("3D驱动: IMU实测")
+        self._btn_drive_mp.setCheckable(True)
+        self._btn_drive_mp.setObjectName("TinyBtn")
+        self._btn_drive_mp.setToolTip("切换 MuJoCo 数字孪生驱动源：IMU 实测 vs MediaPipe 四连杆")
+        self._btn_drive_mp.clicked.connect(self._toggle_drive_mode)
+        tb_lay.addWidget(self._btn_drive_mp)
+
+        btn_imu_reconn = QtWidgets.QPushButton("重连 IMU")
+        btn_imu_reconn.setObjectName("TinyBtn")
+        btn_imu_reconn.clicked.connect(lambda: self._imu_worker.request_reconnect())
+        tb_lay.addWidget(btn_imu_reconn)
+
+        btn_top_stop = QtWidgets.QPushButton("急停 STOP")
+        btn_top_stop.setObjectName("StopBtn")
+        btn_top_stop.clicked.connect(self._on_emergency_stop)
+        tb_lay.addWidget(btn_top_stop)
+
+        outer.addWidget(topbar)
+
+        # ---- 3-Column Body (Camera | 3D CAD | Fixed Control/Telemetry Rail) ----
+        body = QtWidgets.QWidget(self)
+        body_lay = QtWidgets.QHBoxLayout(body)
+        body_lay.setContentsMargins(10, 10, 10, 10)
+        body_lay.setSpacing(10)
+
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal, self)
+
+        # Column 1: Phone Camera + MediaPipe Overlay
+        cam_card = QtWidgets.QFrame()
+        cam_card.setObjectName("PanelCard")
+        cam_v = QtWidgets.QVBoxLayout(cam_card)
+        cam_v.setContentsMargins(0, 0, 0, 0)
+        cam_v.setSpacing(0)
+        cam_head, cam_hl = self._make_card_head("手机相机")
+        self._btn_rotate = QtWidgets.QPushButton(f"{self._rotate_deg}°")
+        self._btn_rotate.setObjectName("TinyBtn")
+        self._btn_rotate.setFixedWidth(40)
+        self._btn_rotate.setToolTip("顺时针旋转画面 0/90/180/270° (T)")
+        self._btn_rotate.clicked.connect(self._cycle_rotate)
+        self._chk_mirror = QtWidgets.QCheckBox("镜像")
+        self._chk_mirror.toggled.connect(lambda v: self._cam_worker.set_mirror(v))
+        btn_reselect = QtWidgets.QPushButton("重选(R)")
+        btn_reselect.setObjectName("TinyBtn")
+        btn_reselect.clicked.connect(self._reset_selection)
+        cam_hl.addStretch(1)
+        cam_hl.addWidget(self._btn_rotate)
+        cam_hl.addWidget(self._chk_mirror)
+        cam_hl.addWidget(btn_reselect)
+        cam_v.addWidget(cam_head)
+        self._video_view = VideoViewport(self)
+        self._video_view.setMinimumSize(320, 320)
+        cam_v.addWidget(self._video_view, stretch=1)
+
+        cam_foot = QtWidgets.QFrame()
+        cam_foot.setObjectName("CardHead")
+        cam_foot.setFixedHeight(30)
+        cam_fl = QtWidgets.QHBoxLayout(cam_foot)
+        cam_fl.setContentsMargins(8, 3, 8, 3)
+        cam_fl.setSpacing(6)
         self._source_edit = QtWidgets.QLineEdit(self._args.source)
-        self._source_edit.setFixedWidth(135)
+        self._source_edit.setFixedWidth(96)
         self._source_edit.returnPressed.connect(self._apply_source)
-        tb.addWidget(self._source_edit)
-
-        btn_apply = QtWidgets.QPushButton("重连相机")
+        btn_apply = QtWidgets.QPushButton("重连")
+        btn_apply.setObjectName("TinyBtn")
         btn_apply.clicked.connect(self._apply_source)
-        tb.addWidget(btn_apply)
-
-        self._btn_scrcpy = QtWidgets.QPushButton("手机推流 (scrcpy)")
+        self._btn_scrcpy = QtWidgets.QPushButton("推流")
+        self._btn_scrcpy.setObjectName("TinyBtn")
         self._btn_scrcpy.setCheckable(True)
         self._btn_scrcpy.clicked.connect(self._toggle_scrcpy)
-        tb.addWidget(self._btn_scrcpy)
-
-        tb.addSeparator()
-
-        self._chk_skeleton = QtWidgets.QCheckBox("MediaPipe 骨骼")
+        self._chk_skeleton = QtWidgets.QCheckBox("骨骼")
         self._chk_skeleton.setChecked(True)
         self._chk_skeleton.toggled.connect(lambda v: self._cam_worker.set_show_skeleton(v))
-        tb.addWidget(self._chk_skeleton)
+        cam_fl.addWidget(self._source_edit)
+        cam_fl.addWidget(btn_apply)
+        cam_fl.addWidget(self._btn_scrcpy)
+        cam_fl.addStretch(1)
+        cam_fl.addWidget(self._chk_skeleton)
+        cam_v.addWidget(cam_foot)
+        splitter.addWidget(cam_card)
 
-        self._chk_mirror = QtWidgets.QCheckBox("画面镜像")
-        self._chk_mirror.setChecked(False)
-        self._chk_mirror.toggled.connect(lambda v: self._cam_worker.set_mirror(v))
-        tb.addWidget(self._chk_mirror)
-
-        self._btn_rotate = QtWidgets.QPushButton(f"旋转: {self._rotate_deg}° (T)")
-        self._btn_rotate.setToolTip("顺时针旋转手机画面 0°/90°/180°/270°（旋转后再做 MediaPipe 识别）")
-        self._btn_rotate.clicked.connect(self._cycle_rotate)
-        tb.addWidget(self._btn_rotate)
-
-        btn_reselect = QtWidgets.QPushButton("重选目标指 (R)")
-        btn_reselect.clicked.connect(self._reset_selection)
-        tb.addWidget(btn_reselect)
-
-        tb.addSeparator()
-
-        tb.addWidget(QtWidgets.QLabel(" 3D视角: "))
+        # Column 2: MuJoCo CAD Digital Twin
+        cad_card = QtWidgets.QFrame()
+        cad_card.setObjectName("PanelCard")
+        cad_v = QtWidgets.QVBoxLayout(cad_card)
+        cad_v.setContentsMargins(0, 0, 0, 0)
+        cad_v.setSpacing(0)
+        cad_head, cad_hl = self._make_card_head("3D CAD")
+        cad_hl.addStretch(1)
         for key in ("oblique", "side", "front", "top"):
             btn = QtWidgets.QPushButton(str(CAMERA_PRESETS[key]["label"]).split()[0])
+            btn.setObjectName("TinyBtn")
             btn.clicked.connect(lambda _chk=False, k=key: self._mujoco_view.apply_preset(k))
-            tb.addWidget(btn)
-
-        self._chk_sites = QtWidgets.QCheckBox("IMU点")
+            cad_hl.addWidget(btn)
+        self._chk_sites = QtWidgets.QCheckBox("IMU")
         self._chk_sites.setChecked(True)
         self._chk_sites.toggled.connect(lambda v: self._mujoco_view.set_visual_options(show_imu_sites=v))
-        tb.addWidget(self._chk_sites)
-
-        self._chk_markers = QtWidgets.QCheckBox("标定板")
+        self._chk_markers = QtWidgets.QCheckBox("标定")
         self._chk_markers.setChecked(False)
         self._chk_markers.toggled.connect(lambda v: self._mujoco_view.set_visual_options(show_markers=v))
-        tb.addWidget(self._chk_markers)
-
-        tb.addSeparator()
-
-        btn_imu_reconn = QtWidgets.QPushButton("重连 IMU (SSH)")
-        btn_imu_reconn.clicked.connect(lambda: self._imu_worker.request_reconnect())
-        tb.addWidget(btn_imu_reconn)
-
-        # ---- Main central layout ----
-        central = QtWidgets.QWidget(self)
-        root_layout = QtWidgets.QVBoxLayout(central)
-        root_layout.setContentsMargins(10, 8, 10, 8)
-        root_layout.setSpacing(8)
-
-        # Dual live viewports
-        splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal, self)
-        self._video_view = VideoViewport(self)
+        cad_hl.addWidget(self._chk_sites)
+        cad_hl.addWidget(self._chk_markers)
+        cad_v.addWidget(cad_head)
         self._mujoco_view = MuJoCoViewport(self._args.mjcf, self)
-        splitter.addWidget(self._video_view)
-        splitter.addWidget(self._mujoco_view)
+        self._mujoco_view.setMinimumSize(320, 320)
+        cad_v.addWidget(self._mujoco_view, stretch=1)
+        splitter.addWidget(cad_card)
+
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 1)
-        root_layout.addWidget(splitter, stretch=5)
+        body_lay.addWidget(splitter, stretch=1)
 
-        # Bottom telemetry cards (IMU left-aligned with digital twin, MediaPipe with camera)
-        bottom_row = QtWidgets.QHBoxLayout()
-        bottom_row.setSpacing(10)
+        # Column 3: Fixed-Width Zero-Jitter Control & Telemetry Rail (372px)
+        rail = QtWidgets.QWidget(self)
+        rail.setFixedWidth(372)
+        rail.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Expanding,
+        )
+        rail_lay = QtWidgets.QVBoxLayout(rail)
+        rail_lay.setContentsMargins(0, 0, 0, 0)
+        rail_lay.setSpacing(10)
 
+        # ---- Card 1: MediaPipe Mapping & Robot Command Dispatch ----
         mp_card = QtWidgets.QFrame()
         mp_card.setObjectName("PanelCard")
-        mp_layout = QtWidgets.QVBoxLayout(mp_card)
-        mp_layout.setContentsMargins(12, 8, 12, 8)
-        mp_layout.setSpacing(6)
-        mp_hdr = QtWidgets.QHBoxLayout()
-        lbl_mp_title = QtWidgets.QLabel("MediaPipe 手部骨骼识别")
-        lbl_mp_title.setObjectName("SectionTitle")
-        self._lbl_mp_status = QtWidgets.QLabel("等待视频流...")
-        self._lbl_mp_status.setObjectName("SubMono")
-        mp_hdr.addWidget(lbl_mp_title)
-        mp_hdr.addStretch(1)
-        mp_hdr.addWidget(self._lbl_mp_status)
-        mp_layout.addLayout(mp_hdr)
+        mp_outer = QtWidgets.QVBoxLayout(mp_card)
+        mp_outer.setContentsMargins(0, 0, 0, 0)
+        mp_outer.setSpacing(0)
+        mp_head, mp_hl = self._make_card_head("MediaPipe 五指映射与下发")
+        mp_hl.addStretch(1)
+        btn_zero = QtWidgets.QPushButton("归零(Z)")
+        btn_zero.setObjectName("TinyBtn")
+        btn_zero.setToolTip("将当前输入姿态标定为零点 (0°)")
+        btn_zero.clicked.connect(lambda: self._cam_worker.request_calibrate_zero())
+        btn_clear_zero = QtWidgets.QPushButton("清零偏")
+        btn_clear_zero.setObjectName("TinyBtn")
+        btn_clear_zero.clicked.connect(lambda: self._cam_worker.request_clear_zero())
+        mp_hl.addWidget(btn_zero)
+        mp_hl.addWidget(btn_clear_zero)
+        mp_outer.addWidget(mp_head)
 
-        mp_grid = QtWidgets.QGridLayout()
-        mp_grid.setHorizontalSpacing(14)
-        mp_grid.setVerticalSpacing(3)
+        mp_body = QtWidgets.QWidget()
+        mp_layout = QtWidgets.QVBoxLayout(mp_body)
+        mp_layout.setContentsMargins(10, 8, 10, 10)
+        mp_layout.setSpacing(7)
+
+        finger_row = QtWidgets.QHBoxLayout()
+        finger_row.setSpacing(4)
+        for fname, short_cn in (
+            ("thumb", "拇指"),
+            ("index", "食指"),
+            ("middle", "中指"),
+            ("ring", "无名指"),
+            ("pinky", "小指"),
+        ):
+            fbtn = QtWidgets.QPushButton(short_cn)
+            fbtn.setObjectName("TinyBtn")
+            fbtn.clicked.connect(lambda _chk=False, f=fname: self._cam_worker.request_select_finger(f))
+            finger_row.addWidget(fbtn, stretch=1)
+        mp_layout.addLayout(finger_row)
+
+        self._lbl_mp_status = self._fixed_mono_label("等待视频流...")
+        mp_layout.addWidget(self._lbl_mp_status)
+
         self._mp_val_labels: list[QtWidgets.QLabel] = []
         self._mp_raw_labels: list[QtWidgets.QLabel] = []
-        raw_names = ("MCP屈伸", "横扫ABD", "PIP屈伸", "DIP屈伸")
+        self._mp_lim_labels: list[QtWidgets.QLabel] = []
+        raw_names = ("MCP", "ABD", "PIP", "DIP")
         for col, (jdesc, rname) in enumerate(zip(JOINT_DESC, raw_names)):
-            hdr = QtWidgets.QLabel(jdesc)
-            hdr.setObjectName("SubMono")
-            val = QtWidgets.QLabel("--.-°")
-            val.setObjectName("MonoVal")
-            raw = QtWidgets.QLabel(f"{rname}: --.-°")
-            raw.setObjectName("SubMono")
-            mp_grid.addWidget(hdr, 0, col)
-            mp_grid.addWidget(val, 1, col)
-            mp_grid.addWidget(raw, 2, col)
+            row = QtWidgets.QFrame()
+            row.setObjectName("KvRow")
+            row.setFixedHeight(24)
+            rl = QtWidgets.QHBoxLayout(row)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(6)
+            lbl_name = self._fixed_mono_label(jdesc, obj_name="FaintMono", width=86)
+            val = self._fixed_mono_label(
+                "  --.-°", obj_name="MonoVal", width=72,
+                align=QtCore.Qt.AlignmentFlag.AlignRight,
+            )
+            lim = self._fixed_mono_label(
+                " ", obj_name="FaintMono", width=34,
+                align=QtCore.Qt.AlignmentFlag.AlignCenter,
+            )
+            raw = self._fixed_mono_label(
+                f"原{rname}: --.-°", obj_name="SubMono", width=115,
+                align=QtCore.Qt.AlignmentFlag.AlignRight,
+            )
+            rl.addWidget(lbl_name)
+            rl.addWidget(val)
+            rl.addWidget(lim)
+            rl.addStretch(1)
+            rl.addWidget(raw)
+            mp_layout.addWidget(row)
             self._mp_val_labels.append(val)
+            self._mp_lim_labels.append(lim)
             self._mp_raw_labels.append(raw)
-        mp_layout.addLayout(mp_grid)
-        bottom_row.addWidget(mp_card, stretch=1)
 
+        cmd_grid = QtWidgets.QGridLayout()
+        cmd_grid.setSpacing(6)
+        self._btn_mode_idle = QtWidgets.QPushButton("仅预览 (暂停)")
+        self._btn_mode_idle.setCheckable(True)
+        self._btn_mode_idle.setChecked(True)
+        self._btn_mode_idle.setFixedHeight(28)
+        self._btn_mode_idle.clicked.connect(self._set_idle_mode)
+
+        self._btn_mode_single = QtWidgets.QPushButton("单次捕获发送 (Space)")
+        self._btn_mode_single.setCheckable(True)
+        self._btn_mode_single.setFixedHeight(28)
+        self._btn_mode_single.clicked.connect(self._on_single_capture)
+
+        self._btn_mode_cont = QtWidgets.QPushButton("持续追踪 (15Hz)")
+        self._btn_mode_cont.setCheckable(True)
+        self._btn_mode_cont.setFixedHeight(28)
+        self._btn_mode_cont.clicked.connect(self._toggle_continuous_mode)
+
+        self._btn_cmd_stop = QtWidgets.QPushButton("急停 STOP")
+        self._btn_cmd_stop.setObjectName("StopBtn")
+        self._btn_cmd_stop.setFixedHeight(28)
+        self._btn_cmd_stop.clicked.connect(self._on_emergency_stop)
+
+        cmd_grid.addWidget(self._btn_mode_idle, 0, 0)
+        cmd_grid.addWidget(self._btn_mode_single, 0, 1)
+        cmd_grid.addWidget(self._btn_mode_cont, 1, 0)
+        cmd_grid.addWidget(self._btn_cmd_stop, 1, 1)
+        mp_layout.addLayout(cmd_grid)
+
+        self._lbl_cmd_status = self._fixed_mono_label("仅预览 · 待命")
+        self._lbl_ctrl_fb = self._fixed_mono_label("控制器: 待命", obj_name="FaintMono")
+        mp_layout.addWidget(self._lbl_cmd_status)
+        mp_layout.addWidget(self._lbl_ctrl_fb)
+        mp_outer.addWidget(mp_body)
+        rail_lay.addWidget(mp_card)
+
+        # ---- Card 2: IMU Estimator & CAD Mechanical Zero Alignment ----
         imu_card = QtWidgets.QFrame()
         imu_card.setObjectName("PanelCard")
-        imu_layout = QtWidgets.QVBoxLayout(imu_card)
-        imu_layout.setContentsMargins(12, 8, 12, 8)
-        imu_layout.setSpacing(6)
-        imu_hdr = QtWidgets.QHBoxLayout()
-        lbl_imu_title = QtWidgets.QLabel("IMU 姿态估计器实测 → MuJoCo CAD 驱动")
-        lbl_imu_title.setObjectName("SectionTitle")
-        self._lbl_imu_status = QtWidgets.QLabel("等待 SSH 连接...")
-        self._lbl_imu_status.setObjectName("SubMono")
-        btn_preset_straight = QtWidgets.QPushButton("直立零位(J4+62°)")
+        imu_outer = QtWidgets.QVBoxLayout(imu_card)
+        imu_outer.setContentsMargins(0, 0, 0, 0)
+        imu_outer.setSpacing(0)
+        imu_head, imu_hl = self._make_card_head("IMU 实测 & CAD 零位")
+        imu_hl.addStretch(1)
+        btn_preset_straight = QtWidgets.QPushButton("J4+62°")
         btn_preset_straight.setObjectName("TinyBtn")
         btn_preset_straight.clicked.connect(lambda: self._apply_cad_preset(DEFAULT_CAD_ZERO_DEG))
-        btn_preset_zero = QtWidgets.QPushButton("CAD原零(0°)")
+        btn_preset_zero = QtWidgets.QPushButton("0°")
         btn_preset_zero.setObjectName("TinyBtn")
         btn_preset_zero.clicked.connect(lambda: self._apply_cad_preset((0.0, 0.0, 0.0, 0.0)))
-        imu_hdr.addWidget(lbl_imu_title)
-        imu_hdr.addWidget(btn_preset_straight)
-        imu_hdr.addWidget(btn_preset_zero)
-        imu_hdr.addStretch(1)
-        imu_hdr.addWidget(self._lbl_imu_status)
-        imu_layout.addLayout(imu_hdr)
+        imu_hl.addWidget(btn_preset_straight)
+        imu_hl.addWidget(btn_preset_zero)
+        imu_outer.addWidget(imu_head)
 
-        imu_grid = QtWidgets.QGridLayout()
-        imu_grid.setHorizontalSpacing(12)
-        imu_grid.setVerticalSpacing(3)
+        imu_body = QtWidgets.QWidget()
+        imu_layout = QtWidgets.QVBoxLayout(imu_body)
+        imu_layout.setContentsMargins(10, 8, 10, 10)
+        imu_layout.setSpacing(6)
+
+        self._lbl_imu_status = self._fixed_mono_label("等待 SSH 连接...")
+        imu_layout.addWidget(self._lbl_imu_status)
+
         self._imu_val_labels: list[QtWidgets.QLabel] = []
         self._imu_sub_labels: list[QtWidgets.QLabel] = []
         self._cad_offset_spins: list[QtWidgets.QDoubleSpinBox] = []
         self._cad_sign_btns: list[QtWidgets.QPushButton] = []
-        for col, jdesc in enumerate(JOINT_DESC):
-            hdr = QtWidgets.QLabel(jdesc)
-            hdr.setObjectName("SubMono")
-            val = QtWidgets.QLabel("--.-°")
-            val.setObjectName("MonoVal")
-            sub = QtWidgets.QLabel("ω: --.-°/s · STALE")
-            sub.setObjectName("SubMono")
+        for col, name in enumerate(JOINT_NAMES):
+            row = QtWidgets.QFrame()
+            row.setObjectName("KvRow")
+            row.setFixedHeight(28)
+            rl = QtWidgets.QHBoxLayout(row)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(6)
 
-            adj_row = QtWidgets.QHBoxLayout()
-            adj_row.setContentsMargins(0, 0, 0, 0)
-            adj_row.setSpacing(4)
+            lbl_j = self._fixed_mono_label(name, obj_name="FaintMono", width=22)
+            val = self._fixed_mono_label(
+                "  --.-°", obj_name="MonoVal", width=66,
+                align=QtCore.Qt.AlignmentFlag.AlignRight,
+            )
+            sub = self._fixed_mono_label(
+                " --.-°/s", obj_name="FaintMono", width=98,
+                align=QtCore.Qt.AlignmentFlag.AlignRight,
+            )
+
             spin = QtWidgets.QDoubleSpinBox()
             spin.setRange(-180.0, 180.0)
             spin.setSingleStep(1.0)
             spin.setDecimals(1)
             spin.setSuffix("°")
-            spin.setPrefix("零偏 ")
-            spin.setToolTip("CAD零位相对实机机械零位的静态偏置角度")
+            spin.setFixedSize(68, 22)
+            spin.setToolTip("CAD零位相对实机机械零位的偏置角")
             spin.setValue(self._cad_zero_deg[col])
             spin.valueChanged.connect(self._on_cad_alignment_changed)
+
             sign_btn = QtWidgets.QPushButton("-q" if self._cad_signs[col] < 0 else "+q")
             sign_btn.setObjectName("TinyBtn")
-            sign_btn.setFixedWidth(32)
-            sign_btn.setToolTip("切换该轴 CAD 相对 IMU bench_fwd 的旋转方向 (-q / +q)")
+            sign_btn.setFixedSize(32, 22)
+            sign_btn.setToolTip("切换 CAD 旋转方向 (-q / +q)")
             sign_btn.clicked.connect(lambda _chk=False, i=col: self._toggle_cad_sign(i))
-            adj_row.addWidget(spin, stretch=1)
-            adj_row.addWidget(sign_btn, stretch=0)
 
-            imu_grid.addWidget(hdr, 0, col)
-            imu_grid.addWidget(val, 1, col)
-            imu_grid.addWidget(sub, 2, col)
-            imu_grid.addLayout(adj_row, 3, col)
+            rl.addWidget(lbl_j)
+            rl.addWidget(val)
+            rl.addWidget(sub)
+            rl.addStretch(1)
+            rl.addWidget(spin)
+            rl.addWidget(sign_btn)
+            imu_layout.addWidget(row)
+
             self._imu_val_labels.append(val)
             self._imu_sub_labels.append(sub)
             self._cad_offset_spins.append(spin)
             self._cad_sign_btns.append(sign_btn)
-        imu_layout.addLayout(imu_grid)
-        bottom_row.addWidget(imu_card, stretch=1)
 
-        root_layout.addLayout(bottom_row, stretch=0)
+        imu_outer.addWidget(imu_body)
+        rail_lay.addWidget(imu_card)
+        rail_lay.addStretch(1)
+
+        body_lay.addWidget(rail, stretch=0)
+        outer.addWidget(body, stretch=1)
         self.setCentralWidget(central)
 
     def _bind_shortcuts(self) -> None:
         QtGui.QShortcut(QtGui.QKeySequence("R"), self, self._reset_selection)
         QtGui.QShortcut(QtGui.QKeySequence("T"), self, self._cycle_rotate)
+        QtGui.QShortcut(QtGui.QKeySequence("Z"), self, lambda: self._cam_worker.request_calibrate_zero())
+        QtGui.QShortcut(QtGui.QKeySequence("Space"), self, self._on_single_capture)
         QtGui.QShortcut(QtGui.QKeySequence("Q"), self, self.close)
         QtGui.QShortcut(QtGui.QKeySequence("Escape"), self, self.close)
         QtGui.QShortcut(QtGui.QKeySequence("1"), self, lambda: self._mujoco_view.apply_preset("oblique"))
@@ -1483,7 +2250,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _cycle_rotate(self) -> None:
         self._rotate_deg = (self._rotate_deg + 90) % 360
-        self._btn_rotate.setText(f"旋转: {self._rotate_deg}° (T)")
+        self._btn_rotate.setText(f"{self._rotate_deg}°")
         self._cam_worker.set_rotate_deg(self._rotate_deg)
         self._save_prefs()
 
@@ -1526,21 +2293,77 @@ class MainWindow(QtWidgets.QMainWindow):
     def _reset_selection(self) -> None:
         self._cam_worker.request_reset_selection()
 
+    def _toggle_drive_mode(self, checked: bool) -> None:
+        self._drive_mp_preview = bool(checked)
+        self._btn_drive_mp.setText(
+            "3D驱动: MediaPipe连杆" if self._drive_mp_preview else "3D驱动: IMU实测"
+        )
+
+    def _sync_track_buttons(self) -> None:
+        mode = self._tracker.mode
+        self._btn_mode_idle.setChecked(mode == "idle")
+        self._btn_mode_single.setChecked(mode == "single")
+        self._btn_mode_cont.setChecked(mode == "continuous")
+
+    def _dispatch_cmds(self, cmds: list[dict]) -> None:
+        for cmd in cmds:
+            self._cmd_worker.send_command(cmd)
+
+    def _set_idle_mode(self) -> None:
+        cmds = self._tracker.set_mode("idle")
+        self._dispatch_cmds(cmds)
+        self._sync_track_buttons()
+        self._lbl_cmd_status.setText(f"仅预览 · {self._cmd_conn_text}")
+
+    def _on_single_capture(self) -> None:
+        cmds, status_text, _vals = self._tracker.trigger_single(self._latest_cam_telemetry)
+        self._dispatch_cmds(cmds)
+        self._sync_track_buttons()
+        self._lbl_cmd_status.setText(status_text)
+
+    def _toggle_continuous_mode(self, checked: bool) -> None:
+        if checked:
+            cmds = self._tracker.set_mode("continuous")
+            self._dispatch_cmds(cmds)
+            self._sync_track_buttons()
+            tel = self._latest_cam_telemetry
+            if tel is not None and tel.selection_state == "locked" and tel.target_deg is not None:
+                self._lbl_cmd_status.setText("持续追踪已开启 · 正在连续下发")
+            else:
+                self._lbl_cmd_status.setText("持续追踪待命中 · 请先点击画面手指锁定")
+        else:
+            self._set_idle_mode()
+
+    def _on_emergency_stop(self) -> None:
+        cmds = self._tracker.emergency_stop()
+        self._dispatch_cmds(cmds)
+        self._sync_track_buttons()
+        self._lbl_cmd_status.setText("已发送急停 /finger/pose/stop · 退回仅预览")
+
     # ---- slots ----
 
     @QtCore.Slot(QtGui.QImage, object)
     def _on_camera_frame(self, image: QtGui.QImage, tel: CameraTelemetry) -> None:
+        self._latest_cam_telemetry = tel
         self._video_view.set_frame(image, tel)
+        palm_tag = "5F基座OK" if tel.palm_ok else "需五指入镜"
+        zero_tag = " · 已归零" if tel.zero_calibrated else ""
         if tel.selection_state == "locked" and tel.target_deg is not None:
-            mode_tag = f"已锁定 {tel.handedness} {tel.finger} · {tel.fps:.1f} FPS"
+            mode_tag = (
+                f"已锁定 {tel.handedness} {tel.finger} · {palm_tag}{zero_tag} · {tel.fps:.1f} FPS"
+            )
             vals = tel.target_deg
             val_style = "color: #5cf09d;"
         elif tel.preview_deg is not None:
-            mode_tag = f"未锁定(预览 {tel.finger or 'index'}) · 手数:{tel.hand_count} · {tel.fps:.1f} FPS"
+            mode_tag = (
+                f"未选指(预览 {tel.finger or 'index'} · {palm_tag}{zero_tag}) · 手:{tel.hand_count} · {tel.fps:.1f} FPS"
+            )
             vals = tel.preview_deg
             val_style = "color: #7cc9ff;"
         else:
-            mode_tag = f"搜索中 · 手数:{tel.hand_count} · {tel.fps:.1f} FPS"
+            mode_tag = (
+                f"请点击叠加层手指 · {palm_tag}{zero_tag} · 手:{tel.hand_count} · {tel.fps:.1f} FPS"
+            )
             vals = None
             val_style = "color: #93a4bc;"
         self._lbl_mp_status.setText(mode_tag)
@@ -1549,20 +2372,66 @@ class MainWindow(QtWidgets.QMainWindow):
         for idx in range(4):
             if vals is not None:
                 self._mp_val_labels[idx].setText(f"{vals[idx]:+6.1f}°")
-                self._mp_val_labels[idx].setStyleSheet(val_style)
+                self._mp_val_labels[idx].setStyleSheet(
+                    "color: #d8b26a;" if tel.clamped_axes[idx] else val_style
+                )
             else:
                 self._mp_val_labels[idx].setText("  --.-°")
-                self._mp_val_labels[idx].setStyleSheet("color: #6b7a90;")
+                self._mp_val_labels[idx].setStyleSheet("color: #757575;")
+            self._mp_lim_labels[idx].setText("限位" if tel.clamped_axes[idx] else "")
+            self._mp_lim_labels[idx].setStyleSheet(
+                "color: #d8b26a;" if tel.clamped_axes[idx] else "color: #757575;"
+            )
             if tel.raw_angles_deg is not None:
-                self._mp_raw_labels[idx].setText(f"{raw_names[idx]}: {tel.raw_angles_deg[idx]:+5.1f}°")
+                self._mp_raw_labels[idx].setText(
+                    f"原{raw_names[idx]}:{tel.raw_angles_deg[idx]:+6.1f}°"
+                )
             else:
-                self._mp_raw_labels[idx].setText(f"{raw_names[idx]}:  --.-°")
+                self._mp_raw_labels[idx].setText(f"原{raw_names[idx]}:  --.-°")
+
+        if self._drive_mp_preview and vals is not None:
+            self._mujoco_view.set_imu_pose(
+                [math.radians(v) for v in vals],
+                [True, True, True, True],
+                is_live=True,
+                hz=tel.fps,
+                status_text=f"MediaPipe 四连杆预览 ({tel.handedness or ''} {tel.finger or 'index'})",
+            )
+
+        stream_cmd = self._tracker.on_telemetry(tel, time.monotonic())
+        if stream_cmd is not None:
+            self._cmd_worker.send_command(stream_cmd)
+            if stream_cmd.get("cmd") == "stream":
+                d = stream_cmd["deg"]
+                self._lbl_cmd_status.setText(
+                    f"持续下发 -> [{d[0]:+.1f}, {d[1]:+.1f}, {d[2]:+.1f}, {d[3]:+.1f}]°"
+                )
+            elif stream_cmd.get("cmd") == "release":
+                self._lbl_cmd_status.setText("持续追踪: 目标丢失，已释放停止")
 
     @QtCore.Slot(str, bool)
     def _on_camera_status(self, message: str, ok: bool) -> None:
         self._video_view.set_status(message, ok)
         if not ok:
             self._lbl_mp_status.setText(message)
+
+    def _refresh_top_pill(self) -> None:
+        arm_str = (
+            "FAULT"
+            if self._motor_fault
+            else ("已使能" if self._motor_armed else ("待命" if self._motor_armed is False else "--"))
+        )
+        imu_str = f"{self._imu_hz:4.1f}Hz" if self._imu_last_recv > 0 else "离线"
+        self._lbl_top_pill.setText(f"ARM:{arm_str} | IMU:{imu_str}")
+        if self._motor_fault:
+            dot = "#d97a7a"
+        elif self._motor_armed:
+            dot = "#8fbf7f"
+        elif self._imu_last_recv > 0:
+            dot = "#d8b26a"
+        else:
+            dot = "#757575"
+        self._pill_dot.setStyleSheet(f"background-color: {dot};")
 
     @QtCore.Slot(dict)
     def _on_imu_state(self, msg: dict) -> None:
@@ -1579,31 +2448,64 @@ class MainWindow(QtWidgets.QMainWindow):
         valid = msg.get("valid", [False, False, False, False])
         any_valid = any(valid)
         status = (
-            f"实测在线 ({self._imu_hz:.1f} Hz · bench FWD)"
+            f"实测在线 ({self._imu_hz:4.1f} Hz · bench_fwd)"
             if any_valid
-            else "IMU 初始化/静止校准中 (无有效四轴解算)"
+            else "IMU 初始化校准中..."
         )
         self._lbl_imu_status.setText(status)
-        self._mujoco_view.set_imu_pose(pos_rad, valid, is_live=True, hz=self._imu_hz, status_text=status)
+        self._refresh_top_pill()
+        if not self._drive_mp_preview:
+            self._mujoco_view.set_imu_pose(
+                pos_rad, valid, is_live=True, hz=self._imu_hz, status_text=status
+            )
 
         for idx, name in enumerate(JOINT_NAMES):
             p = pos_rad[idx] if idx < len(pos_rad) else None
             v = vel_rad[idx] if idx < len(vel_rad) else None
             ok = bool(valid[idx]) if idx < len(valid) else False
             diag = self._imu_diag.get(name, {})
-            sigma = diag.get("values", {}).get("sigma_deg")
             lvl = diag.get("level")
-            lvl_tag = {0: "OK", 1: "WARN", 2: "ERR", 3: "STALE"}.get(lvl, "LIVE" if ok else "STALE")
+            lvl_tag = {0: "OK", 1: "W", 2: "E", 3: "-"}.get(lvl, "OK" if ok else "--")
             if ok and p is not None:
                 self._imu_val_labels[idx].setText(f"{math.degrees(p):+6.1f}°")
-                color = "#5cf09d" if lvl in (None, 0) else "#f5c25b"
+                color = "#8fbf7f" if lvl in (None, 0) else "#d8b26a"
                 self._imu_val_labels[idx].setStyleSheet(f"color: {color};")
             else:
                 self._imu_val_labels[idx].setText("  --.-°")
-                self._imu_val_labels[idx].setStyleSheet("color: #7c899e;")
-            vel_txt = f"{math.degrees(v):+5.1f}°/s" if v is not None else " --.-°/s"
-            sig_txt = f" σ={sigma:.1f}°" if isinstance(sigma, (int, float)) else ""
-            self._imu_sub_labels[idx].setText(f"ω:{vel_txt}{sig_txt} · {lvl_tag}")
+                self._imu_val_labels[idx].setStyleSheet("color: #757575;")
+            vel_txt = f"{math.degrees(v):+6.1f}°/s" if v is not None else "  --.-°/s"
+            self._imu_sub_labels[idx].setText(f"{vel_txt} · {lvl_tag}")
+
+    @QtCore.Slot(str, bool)
+    def _on_cmd_status(self, message: str, _ok: bool) -> None:
+        self._cmd_conn_text = message
+        if self._tracker.mode == "idle":
+            self._lbl_cmd_status.setText(f"仅预览 · {message}")
+
+    @QtCore.Slot(dict)
+    def _on_cmd_reply(self, msg: dict) -> None:
+        mtype = msg.get("type")
+        if mtype == "cmd_err":
+            self._lbl_ctrl_fb.setText(f"指令错误: {msg.get('error', '')}")
+            self._lbl_ctrl_fb.setStyleSheet("color: #d97a7a;")
+        elif mtype == "motor_flags":
+            self._motor_armed = msg.get("armed")
+            self._motor_fault = msg.get("fault")
+            self._refresh_top_pill()
+        elif mtype == "pose_status":
+            try:
+                payload = json.loads(str(msg.get("raw", "")))
+                state = payload.get("state", "")
+                detail = payload.get("message", "")
+                self._lbl_ctrl_fb.setText(f"控制器[{state}]: {detail}")
+                if state in ("rejected", "interrupted", "timed_out"):
+                    self._lbl_ctrl_fb.setStyleSheet("color: #d97a7a;")
+                elif state in ("arming", "running", "accepted"):
+                    self._lbl_ctrl_fb.setStyleSheet("color: #d8b26a;")
+                else:
+                    self._lbl_ctrl_fb.setStyleSheet("color: #8fbf7f;")
+            except (json.JSONDecodeError, AttributeError):
+                pass
 
     @QtCore.Slot(dict)
     def _on_imu_diag(self, msg: dict) -> None:
@@ -1615,25 +2517,30 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_imu_status(self, message: str, ok: bool) -> None:
         self._imu_conn_text = message
         self._lbl_imu_status.setText(message)
-        if not ok or self._imu_last_recv == 0.0:
+        if not self._drive_mp_preview and (not ok or self._imu_last_recv == 0.0):
             self._mujoco_view.set_imu_status(message, is_live=False)
 
     def _on_render_tick(self) -> None:
         if self._imu_last_recv > 0 and (time.monotonic() - self._imu_last_recv) > 0.8:
             stale_msg = f"IMU 数据超时 (>0.8s) · {self._imu_conn_text}"
             self._lbl_imu_status.setText(stale_msg)
-            self._mujoco_view.set_imu_status(stale_msg, is_live=False)
+            if not self._drive_mp_preview:
+                self._mujoco_view.set_imu_status(stale_msg, is_live=False)
             self._imu_last_recv = 0.0
+            self._refresh_top_pill()
         self._mujoco_view.tick_render()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
         self._render_timer.stop()
+        self._dispatch_cmds(self._tracker.set_mode("idle"))
         self._cam_worker.stop()
         self._imu_worker.stop()
+        self._cmd_worker.stop()
         # Stop scrcpy first so a blocking capture.read() on /dev/video2 unblocks promptly.
         self._scrcpy.stop()
         self._cam_worker.wait(5000)
         self._imu_worker.wait(5000)
+        self._cmd_worker.wait(5000)
         self._mujoco_view.close_renderer()
         super().closeEvent(event)
 

@@ -10,7 +10,16 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from hand_simulation import FINGER_JOINTS, FingerAngles, FingerMapper, TargetCommands, finger_angles
+from hand_simulation import (
+    DEFAULT_CAD_LINKS_M,
+    FINGER_JOINTS,
+    FingerAngles,
+    FingerMapper,
+    RobotLinkageMapper,
+    TargetCommands,
+    finger_angles,
+    palm_base_frame,
+)
 
 
 ROLES = ("flexion", "abduction", "flexion", "flexion")
@@ -261,6 +270,133 @@ class TrackingCommandsTests(unittest.TestCase):
     def test_nonfinite_targets_are_not_serialized(self):
         with self.assertRaises(ValueError):
             self.commands.update((0, math.nan, 0, 0), 0)
+
+
+def _metric_hand(mcp=35.0, pip=55.0, dip=25.0, abduction=10.0,
+                 finger="index", scale_bone=1.0, mirrored=False):
+    """Build a realistic metric (~8 cm palm) 21-point hand with configurable bone scale."""
+    raw = landmarks(mcp=mcp, pip=pip, dip=dip, abduction=abduction,
+                    mirrored=mirrored, finger=finger)
+    scaled = [(p[0] * 0.04, p[1] * 0.04, p[2] * 0.04) for p in raw]
+    # Re-scale only the chosen finger's segment lengths while keeping exact directions
+    if scale_bone != 1.0:
+        joints = FINGER_JOINTS[finger]
+        cur = list(scaled)
+        for prev_i, cur_i in zip(joints, joints[1:]):
+            delta = tuple(scaled[cur_i][k] - scaled[prev_i][k] for k in range(3))
+            cur[cur_i] = tuple(cur[prev_i][k] + scale_bone * delta[k] for k in range(3))
+        scaled = cur
+    return scaled
+
+
+class RobotLinkageMapperTests(unittest.TestCase):
+    def test_chirality_consistency_and_bone_length_invariance(self):
+        # landmarks() has wrist->MCP along +Y, thumb/index at +X, flexion at +Z:
+        # matches make_observation convention (Right when un-mirrored, Left when mirrored).
+        for hand, mirrored in (("Right", False), ("Left", True)):
+            hand_pts = _metric_hand(mcp=40.0, pip=60.0, dip=25.0, abduction=12.0,
+                                    finger="index", scale_bone=1.0, mirrored=mirrored)
+            palm = palm_base_frame(hand_pts, hand)
+            self.assertEqual(palm.handedness, hand)
+            # Flexion side (+Z in _metric_hand) must have same palm_normal sign for Left & Right
+            self.assertGreater(palm.palm_normal[2], 0.9)
+
+        base_mapper = RobotLinkageMapper()
+        stretched_mapper = RobotLinkageMapper()
+        ref = base_mapper.map_landmarks(
+            _metric_hand(scale_bone=1.0, mirrored=False), "Right", "index", 0.0
+        )
+        jitter = stretched_mapper.map_landmarks(
+            _metric_hand(scale_bone=1.9, mirrored=False), "Right", "index", 0.0
+        )
+        for a, b in zip(ref.bench_deg, jitter.bench_deg):
+            self.assertAlmostEqual(a, b, places=5)
+
+        # Verify constant CAD FK link lengths regardless of MediaPipe length drift
+        for p_a, p_b, expected_len in zip(
+            jitter.link_positions_m, jitter.link_positions_m[1:], DEFAULT_CAD_LINKS_M
+        ):
+            self.assertAlmostEqual(math.dist(p_a, p_b), expected_len, places=6)
+
+    def test_mediapipe_camera_forward_curl_is_positive_bench_angle(self):
+        # Simulate real MediaPipe camera world_landmarks (+X right, +Y down, +Z away):
+        # un-mirrored physical Right hand palm facing camera (labeled "Left" by MediaPipe),
+        # with index curling forward toward the camera (-Z).
+        base = _metric_hand(mcp=40.0, pip=55.0, dip=30.0, abduction=0.0, finger="index", mirrored=True)
+        # Convert Y-up (+Z curl) -> Y-down (-Z curl toward camera)
+        mp_world = [(p[0], -p[1], -p[2]) for p in base]
+        res = RobotLinkageMapper().map_landmarks(mp_world, "Left", "index", 0.0)
+        self.assertGreater(res.raw_angles.mcp, 30.0)
+        self.assertGreater(res.raw_angles.pip, 45.0)
+        self.assertGreater(res.raw_angles.dip, 20.0)
+        self.assertGreater(res.bench_deg[0], 30.0)
+        self.assertGreater(res.bench_deg[2], 45.0)
+        self.assertGreater(res.bench_deg[3], 20.0)
+
+    def test_joint_travel_anti_hyperextension_and_total_curl_limits(self):
+        mapper = RobotLinkageMapper(max_total_curl_deg=200.0)
+        over_curl = _metric_hand(mcp=85.0, pip=85.0, dip=75.0, abduction=45.0, finger="middle")
+        res = mapper.map_landmarks(over_curl, "Right", "middle", 0.0)
+        j1, j2, j3, j4 = res.bench_deg
+        self.assertLessEqual(j2, 30.0 + 1e-6)
+        self.assertGreaterEqual(j3, 0.0)
+        self.assertGreaterEqual(j4, 0.0)
+        self.assertLessEqual(j1 + j3 + j4, 200.0 + 1e-6)
+        self.assertTrue(any(res.clamped_axes))
+
+        mapper.reset()
+        hyper = _metric_hand(mcp=0.0, pip=-35.0, dip=-25.0, abduction=-25.0, finger="middle")
+        res_h = mapper.map_landmarks(hyper, "Right", "middle", 0.0)
+        self.assertGreaterEqual(res_h.bench_deg[1], -10.0)
+        self.assertGreaterEqual(res_h.bench_deg[2], 0.0)
+        self.assertGreaterEqual(res_h.bench_deg[3], 0.0)
+
+    def test_spike_and_rate_limit_dampens_sudden_jump(self):
+        mapper = RobotLinkageMapper(max_rate_deg_s=100.0, max_jump_deg=30.0, ema_alpha=0.5)
+        initial = mapper.map_landmarks(
+            _metric_hand(mcp=0.0, pip=0.0, dip=0.0, abduction=0.0), "Right", "index", 0.0
+        )
+        stepped = mapper.map_landmarks(
+            _metric_hand(mcp=75.0, pip=80.0, dip=60.0, abduction=20.0), "Right", "index", 0.05
+        )
+        # In 0.05s at max 100 deg/s, per-axis movement must be capped <= 5 deg
+        for a, b in zip(initial.bench_deg, stepped.bench_deg):
+            self.assertLessEqual(abs(b - a), 5.0 + 1e-6)
+
+    def test_abduction_direction_and_zero_calibration_reset(self):
+        mapper = RobotLinkageMapper(ema_alpha=1.0, max_rate_deg_s=1000.0, max_jump_deg=180.0)
+        # Positive +lateral sweep in _metric_hand(abduction=+15) should produce negative J2
+        # (flipped relative to palm.lateral to match hardware/CAD sweep convention).
+        baseline = mapper.map_landmarks(
+            _metric_hand(mcp=25.0, pip=40.0, dip=15.0, abduction=0.0), "Right", "index", 0.0
+        )
+        swept = mapper.map_landmarks(
+            _metric_hand(mcp=25.0, pip=40.0, dip=15.0, abduction=15.0), "Right", "index", 0.5
+        )
+        self.assertLess(swept.raw_angles.abduction, baseline.raw_angles.abduction - 10.0)
+
+        # Calibrating zero at arbitrary posture zeroes both raw_angles and bench_deg immediately
+        pose = _metric_hand(mcp=25.0, pip=40.0, dip=15.0, abduction=-20.0)
+        mapper.map_landmarks(pose, "Right", "index", 1.0)
+        offset = mapper.calibrate_zero()
+        self.assertIsNotNone(offset)
+        zeroed = mapper.map_landmarks(pose, "Right", "index", 1.1)
+        for val in zeroed.bench_deg:
+            self.assertAlmostEqual(val, 0.0, places=5)
+        for val in (zeroed.raw_angles.mcp, zeroed.raw_angles.abduction,
+                    zeroed.raw_angles.pip, zeroed.raw_angles.dip):
+            self.assertAlmostEqual(val, 0.0, places=5)
+
+        # Incremental +20 deg PIP flex relative to zeroed pose gives ~+20 deg
+        curled = _metric_hand(mcp=25.0, pip=60.0, dip=15.0, abduction=-20.0)
+        inc = mapper.map_landmarks(curled, "Right", "index", 1.5)
+        self.assertAlmostEqual(inc.bench_deg[2], 20.0, delta=0.1)
+
+        # Clearing zero restores original absolute angle
+        mapper.clear_zero()
+        restored = mapper.map_landmarks(pose, "Right", "index", 2.0)
+        self.assertGreater(restored.bench_deg[1], 10.0)
+        self.assertGreater(restored.bench_deg[2], 35.0)
 
 
 if __name__ == "__main__":

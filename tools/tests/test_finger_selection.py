@@ -21,7 +21,12 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from finger_selection import FingerSelector, HandObservation
+from finger_selection import (
+    FingerSelector,
+    HandObservation,
+    five_finger_palm_ready,
+    pick_finger_at,
+)
 from hand_simulation import FINGER_JOINTS
 
 
@@ -425,6 +430,42 @@ class SelectionTests(unittest.TestCase):
                 selector.update([], now)
         with self.assertRaises(ValueError):
             FingerSelector("unknown")
+
+    def test_five_finger_palm_ready_and_pick_finger_at(self):
+        obs = make_observation(extended=("thumb", "index", "middle", "ring", "pinky"))
+        self.assertTrue(five_finger_palm_ready(obs))
+        # Midpoint on ring middle phalanx in normalized image coordinates
+        ring_p = obs.image_landmarks[FINGER_JOINTS["ring"][1]]
+        ring_q = obs.image_landmarks[FINGER_JOINTS["ring"][2]]
+        mx = (ring_p[0] + ring_q[0]) / 2.0
+        my = (ring_p[1] + ring_q[1]) / 2.0
+        self.assertEqual(pick_finger_at([obs], mx, my), ("Right", "ring"))
+        # Clicking outside hand bounds returns None
+        self.assertIsNone(pick_finger_at([obs], 0.01, 0.01))
+        # Degenerate palm fails five_finger_palm_ready
+        collapsed = make_observation(extended=("index",))
+        collapsed.world_landmarks[5] = collapsed.world_landmarks[17]
+        self.assertFalse(five_finger_palm_ready(collapsed))
+
+    def test_direct_select_locks_five_finger_open_hand_and_tracks_curl(self):
+        selector = FingerSelector()
+        open_hand = make_observation(
+            hand="Left", extended=("thumb", "index", "middle", "ring", "pinky")
+        )
+        frame = selector.select([open_hand], "Left", "index", 0.0)
+        self.assertEqual(frame.state, "locked")
+        self.assertEqual((frame.handedness, frame.finger), ("Left", "index"))
+        self.assertIsNotNone(frame.observation)
+
+        curled = make_observation(
+            hand="Left",
+            extended=("thumb", "middle", "ring", "pinky"),
+            bends={"index": (45, 70, 35)},
+        )
+        tracked = selector.update([curled], 0.1)
+        self.assertEqual(tracked.state, "locked")
+        self.assertEqual((tracked.handedness, tracked.finger), ("Left", "index"))
+        self.assertIsNotNone(tracked.observation)
 
 
 if __name__ == "__main__":

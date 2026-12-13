@@ -1,12 +1,17 @@
 """Unit tests for pure helpers in finger_preview_gui.py (headless-safe)."""
 import math
+import os
 import unittest
 
 import cv2
 import numpy as np
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from finger_preview_gui import (
     CAMERA_PRESETS,
+    CameraTelemetry,
+    PoseTrackingController,
+    VideoViewport,
     draw_hand_skeleton,
     imu_bench_to_cad_rad,
     parse_imu_relay_line,
@@ -78,6 +83,84 @@ class TestFingerPreviewGuiHelpers(unittest.TestCase):
             self.assertGreater(preset["distance"], 0.0)
             self.assertTrue(math.isfinite(preset["azimuth"]))
             self.assertTrue(math.isfinite(preset["elevation"]))
+
+    def test_video_viewport_click_emits_normalized_coordinates(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        _ = app
+        vp = VideoViewport()
+        vp.resize(640, 480)
+        vp.show()
+        qimg = QtGui.QImage(640, 480, QtGui.QImage.Format.Format_RGB888)
+        qimg.fill(QtGui.QColor(30, 30, 30))
+        tel = CameraTelemetry(
+            fps=30.0, width=640, height=480, hand_count=0,
+            selection_state="searching", handedness=None, finger=None, cycles=0,
+            target_deg=None, preview_deg=None, raw_angles_deg=None, source_label="mock",
+        )
+        vp.set_frame(qimg, tel)
+        app.processEvents()
+        vp.grab()
+
+        emitted: list[tuple[float, float]] = []
+        vp.finger_clicked.connect(lambda nx, ny: emitted.append((nx, ny)))
+        event = QtGui.QMouseEvent(
+            QtCore.QEvent.Type.MouseButtonPress,
+            QtCore.QPointF(320.0, 240.0),
+            QtCore.QPointF(320.0, 240.0),
+            QtCore.Qt.MouseButton.LeftButton,
+            QtCore.Qt.MouseButton.LeftButton,
+            QtCore.Qt.KeyboardModifier.NoModifier,
+        )
+        vp.mousePressEvent(event)
+        self.assertEqual(len(emitted), 1)
+        self.assertAlmostEqual(emitted[0][0], 0.5, places=2)
+        self.assertAlmostEqual(emitted[0][1], 0.5, places=2)
+
+    def test_pose_tracking_controller_single_and_continuous_modes(self):
+        ctrl = PoseTrackingController(stream_hz=10.0)
+        self.assertEqual(ctrl.mode, "idle")
+
+        locked_tel = CameraTelemetry(
+            fps=30.0, width=640, height=480, hand_count=1,
+            selection_state="locked", handedness="Right", finger="index", cycles=0,
+            target_deg=(12.5, 1.0, 35.0, 20.0), preview_deg=None,
+            raw_angles_deg=(12.5, 1.0, 35.0, 20.0), source_label="mock", palm_ok=True,
+        )
+        # Idle ignores frames without emitting commands
+        self.assertIsNone(ctrl.on_telemetry(locked_tel, 0.0))
+
+        # Single-shot captures once into /finger/pose/target and stops sending further frames
+        cmds, msg, vals = ctrl.trigger_single(locked_tel)
+        self.assertEqual(ctrl.mode, "single")
+        self.assertEqual(vals, (12.5, 1.0, 35.0, 20.0))
+        self.assertEqual(cmds, [{"cmd": "target", "deg": [12.5, 1.0, 35.0, 20.0]}])
+        self.assertIn("单次捕获", msg)
+        self.assertIsNone(ctrl.on_telemetry(locked_tel, 0.2))
+
+        # Continuous mode streams at configured rate and releases cleanly on loss or exit
+        self.assertEqual(ctrl.set_mode("continuous"), [])
+        self.assertEqual(ctrl.on_telemetry(locked_tel, 1.0),
+                         {"cmd": "stream", "deg": [12.5, 1.0, 35.0, 20.0]})
+        self.assertIsNone(ctrl.on_telemetry(locked_tel, 1.02))  # throttled
+        self.assertEqual(ctrl.on_telemetry(locked_tel, 1.11),
+                         {"cmd": "stream", "deg": [12.5, 1.0, 35.0, 20.0]})
+
+        lost_tel = CameraTelemetry(
+            fps=30.0, width=640, height=480, hand_count=0,
+            selection_state="lost", handedness="Right", finger="index", cycles=0,
+            target_deg=None, preview_deg=None, raw_angles_deg=None, source_label="mock",
+            palm_ok=False,
+        )
+        self.assertEqual(ctrl.on_telemetry(lost_tel, 1.15), {"cmd": "release"})
+        self.assertIsNone(ctrl.on_telemetry(lost_tel, 1.20))
+
+        # Re-streaming then stopping continuously or via emergency stop sends release / stop
+        self.assertEqual(ctrl.on_telemetry(locked_tel, 1.25),
+                         {"cmd": "stream", "deg": [12.5, 1.0, 35.0, 20.0]})
+        self.assertEqual(ctrl.set_mode("idle"), [{"cmd": "release"}])
+        self.assertEqual(ctrl.emergency_stop(), [{"cmd": "stop"}])
+        self.assertEqual(ctrl.mode, "idle")
 
 
 if __name__ == "__main__":
