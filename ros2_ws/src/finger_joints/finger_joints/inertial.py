@@ -244,9 +244,12 @@ class ChainEKF:
             c = child - axis * (axis @ child)
             self.lever[i] = min(np.linalg.norm(p), np.linalg.norm(c))
             if self.lever[i] < MIN_LEVER:
-                self.status = f'J{i+1} gravity unobservable at startup'
-                return
-            seed[i] = atan2(axis @ np.cross(c, p), p @ c)
+                # Weak gravity axis at startup: initialize to 0 rad with wide prior
+                # so remaining observable joints start immediately instead of blocking.
+                seed[i] = 0.
+                self.P[i, i] = radians(30.) ** 2
+            else:
+                seed[i] = atan2(axis @ np.cross(c, p), p @ c)
             parent = child
         self.angle = seed
         self.valid = True

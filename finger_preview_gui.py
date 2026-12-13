@@ -33,6 +33,13 @@ from finger_selection import (
     pick_finger_at,
 )
 from hand_simulation import FINGER_JOINTS, RobotLinkageMapper
+from kinematics_ik import (
+    DEFAULT_HOME_Q_DEG,
+    FingerKinematics,
+    phone_spherical_target,
+    workspace_trajectory_target,
+)
+from phone_imu_bridge import PhoneImuServer, setup_adb_phone_bridge
 from simulation.finger_sim.model import load_mujoco_model
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -438,6 +445,14 @@ class CameraWorker(QtCore.QThread):
         self._show_skeleton = True
         self._mirror = False
         self._rotate_deg = int(rotate_deg) % 360
+        self._paused = False
+
+    def set_paused(self, paused: bool) -> None:
+        with self._lock:
+            changed = self._paused != bool(paused)
+            self._paused = bool(paused)
+        if changed:
+            self._reconnect_evt.set()
 
     def set_show_skeleton(self, enabled: bool) -> None:
         with self._lock:
@@ -517,6 +532,11 @@ class CameraWorker(QtCore.QThread):
                 self._reconnect_evt.clear()
                 with self._lock:
                     src_str = self._source
+                    is_paused = self._paused
+                if is_paused:
+                    self.status_changed.emit("非视觉模式 · 已暂停相机推流以节省 USB/CPU", False)
+                    self._reconnect_evt.wait(0.35)
+                    continue
                 source = int(src_str) if src_str.isdecimal() else src_str
                 is_video_file = (
                     isinstance(source, str)
@@ -1128,9 +1148,13 @@ class VideoViewport(QtWidgets.QWidget):
         self._telemetry = telemetry
         self.update()
 
-    def set_status(self, text: str, ok: bool) -> None:
+    def set_status(self, text: str, ok: bool, clear_pixmap: bool = False) -> None:
         self._status_text = text
         self._status_ok = ok
+        if clear_pixmap:
+            self._pixmap = None
+            self._telemetry = None
+            self._hover_hit = None
         self.update()
 
     def _widget_to_norm(self, pos: QtCore.QPointF) -> tuple[float, float] | None:
@@ -1333,6 +1357,8 @@ class MuJoCoViewport(QtWidgets.QWidget):
         self._imu_live = False
         self._imu_hz = 0.0
         self._imu_status = "等待 IMU 姿态估计器数据..."
+        self._ik_target_pos: tuple[float, float, float] | None = None
+        self._ik_fk_pos: tuple[float, float, float] | None = None
         self._pixmap: QtGui.QPixmap | None = None
         self._dirty = True
 
@@ -1404,10 +1430,37 @@ class MuJoCoViewport(QtWidgets.QWidget):
         self._imu_live = is_live
         self.update()
 
+    def set_ik_markers(
+        self,
+        target_pos_m: tuple[float, float, float] | None,
+        fk_pos_m: tuple[float, float, float] | None,
+    ) -> None:
+        if target_pos_m != self._ik_target_pos or fk_pos_m != self._ik_fk_pos:
+            self._ik_target_pos = target_pos_m
+            self._ik_fk_pos = fk_pos_m
+            self._dirty = True
+
     def render_now(self) -> None:
         if self._renderer is None:
             return
         self._renderer.update_scene(self._data, camera=self._cam, scene_option=self._opt)
+        scene = self._renderer.scene
+        ident_mat = np.eye(3, dtype=float).ravel()
+        for pos, radius, rgba in (
+            (self._ik_target_pos, 0.007, (0.92, 0.38, 0.36, 0.88)),
+            (self._ik_fk_pos, 0.005, (0.56, 0.78, 0.50, 0.92)),
+        ):
+            if pos is not None and scene.ngeom < scene.maxgeom:
+                geom = scene.geoms[scene.ngeom]
+                self._mujoco.mjv_initGeom(
+                    geom,
+                    int(self._mujoco.mjtGeom.mjGEOM_SPHERE),
+                    np.array([radius, 0.0, 0.0], dtype=float),
+                    np.array(pos, dtype=float),
+                    ident_mat,
+                    np.array(rgba, dtype=np.float32),
+                )
+                scene.ngeom += 1
         rgb = self._renderer.render()
         h, w, ch = rgb.shape
         qimg = QtGui.QImage(rgb.data, w, h, ch * w, QtGui.QImage.Format.Format_RGB888).copy()
@@ -1654,8 +1707,41 @@ QLineEdit, QDoubleSpinBox {
     font-family: "JetBrains Mono", "Cascadia Code", "Fira Code", monospace;
     font-size: 11px;
 }
-QLineEdit:focus, QDoubleSpinBox:focus {
+QLineEdit:focus, QDoubleSpinBox:focus, QComboBox:focus {
     border-color: #f2f2f2;
+}
+QComboBox {
+    background-color: #232323;
+    border: 1px solid #2f2f2f;
+    border-radius: 2px;
+    padding: 2px 8px;
+    color: #f2f2f2;
+    font-size: 11px;
+}
+QComboBox QAbstractItemView {
+    background-color: #1a1a1a;
+    border: 1px solid #2f2f2f;
+    selection-background-color: #f2f2f2;
+    selection-color: #101010;
+}
+QTabWidget::pane {
+    border: none;
+    background-color: transparent;
+}
+QTabBar::tab {
+    background-color: #161616;
+    border: 1px solid #2f2f2f;
+    border-radius: 2px;
+    padding: 3px 10px;
+    margin-right: 4px;
+    color: #a8a8a8;
+    font-size: 11px;
+}
+QTabBar::tab:selected {
+    background-color: #f2f2f2;
+    border-color: #f2f2f2;
+    color: #101010;
+    font-weight: 600;
 }
 QCheckBox {
     spacing: 4px;
@@ -1751,16 +1837,32 @@ class MainWindow(QtWidgets.QMainWindow):
         self._imu_hz = 0.0
         self._imu_conn_text = "等待连接 IMU 估计器..."
         self._imu_diag: dict[str, dict] = {}
-        self._drive_mp_preview = False
+        self._drive_source = "imu"  # "imu" | "mediapipe" | "ik_phone" | "ik_pos"
+        self._ik_traj_mode = "manual"  # "manual" | "circle" | "figure8"
+        self._ik_t0 = time.monotonic()
+        self._kin = FingerKinematics(
+            mjcf_path=args.mjcf,
+            cad_zero_deg=tuple(self._cad_zero_deg),
+            cad_signs=tuple(self._cad_signs),
+        )
+        home_fk = self._kin.fk(DEFAULT_HOME_Q_DEG)
+        self._ik_last_q: tuple[float, float, float, float] = DEFAULT_HOME_Q_DEG
+        self._ik_home_xyz_m: tuple[float, float, float] = home_fk.tip_pos_m
+        self._phone_server = PhoneImuServer(port=args.phone_imu_port)
+        self._phone_srv_ok, self._phone_srv_msg = self._phone_server.start()
+
         self._tracker = PoseTrackingController(stream_hz=15.0)
         self._latest_cam_telemetry: CameraTelemetry | None = None
+        self._latest_cmd_telemetry: CameraTelemetry | None = None
         self._cmd_conn_text = "待机"
         self._motor_armed: bool | None = None
         self._motor_fault: bool | None = None
+        self._scrcpy_resume_needed = False
 
         self._build_ui()
         self._bind_shortcuts()
         self._mujoco_view.set_cad_alignment(self._cad_zero_deg, self._cad_signs)
+        self._update_ik_tick()
 
         # Optionally start phone scrcpy stream before camera worker opens /dev/video2
         if args.auto_scrcpy and args.source.startswith("/dev/video"):
@@ -1908,12 +2010,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._btn_disarm.clicked.connect(lambda: self._cmd_worker.send_command({"cmd": "arm", "enabled": False}))
         tb_lay.addWidget(self._btn_disarm)
 
-        self._btn_drive_mp = QtWidgets.QPushButton("3D驱动: IMU实测")
-        self._btn_drive_mp.setCheckable(True)
-        self._btn_drive_mp.setObjectName("TinyBtn")
-        self._btn_drive_mp.setToolTip("切换 MuJoCo 数字孪生驱动源：IMU 实测 vs MediaPipe 四连杆")
-        self._btn_drive_mp.clicked.connect(self._toggle_drive_mode)
-        tb_lay.addWidget(self._btn_drive_mp)
+        self._combo_drive = QtWidgets.QComboBox()
+        self._combo_drive.setFixedWidth(158)
+        self._combo_drive.addItem("3D驱动: IMU实测", "imu")
+        self._combo_drive.addItem("3D驱动: MediaPipe连杆", "mediapipe")
+        self._combo_drive.addItem("3D驱动: IK·手机姿态球", "ik_phone")
+        self._combo_drive.addItem("3D驱动: IK·空间目标点", "ik_pos")
+        self._combo_drive.setToolTip("切换 MuJoCo 数字孪生驱动源及任务下发来源")
+        self._combo_drive.currentIndexChanged.connect(self._on_drive_combo_changed)
+        tb_lay.addWidget(self._combo_drive)
 
         btn_imu_reconn = QtWidgets.QPushButton("重连 IMU")
         btn_imu_reconn.setObjectName("TinyBtn")
@@ -2030,29 +2135,38 @@ class MainWindow(QtWidgets.QMainWindow):
         rail_lay.setContentsMargins(0, 0, 0, 0)
         rail_lay.setSpacing(10)
 
-        # ---- Card 1: MediaPipe Mapping & Robot Command Dispatch ----
+        # ---- Card 1: Tabbed Kinematics Mapping (MediaPipe | IK/FK) & Dispatch ----
         mp_card = QtWidgets.QFrame()
         mp_card.setObjectName("PanelCard")
         mp_outer = QtWidgets.QVBoxLayout(mp_card)
         mp_outer.setContentsMargins(0, 0, 0, 0)
         mp_outer.setSpacing(0)
-        mp_head, mp_hl = self._make_card_head("MediaPipe 五指映射与下发")
+        mp_head, mp_hl = self._make_card_head("运动学映射 & 下发")
         mp_hl.addStretch(1)
         btn_zero = QtWidgets.QPushButton("归零(Z)")
         btn_zero.setObjectName("TinyBtn")
-        btn_zero.setToolTip("将当前输入姿态标定为零点 (0°)")
-        btn_zero.clicked.connect(lambda: self._cam_worker.request_calibrate_zero())
+        btn_zero.setToolTip("标定 MediaPipe 当前手姿 / 手机 IMU 当前姿态为零点")
+        btn_zero.clicked.connect(self._on_zero_action)
         btn_clear_zero = QtWidgets.QPushButton("清零偏")
         btn_clear_zero.setObjectName("TinyBtn")
-        btn_clear_zero.clicked.connect(lambda: self._cam_worker.request_clear_zero())
+        btn_clear_zero.clicked.connect(self._on_clear_zero_action)
         mp_hl.addWidget(btn_zero)
         mp_hl.addWidget(btn_clear_zero)
         mp_outer.addWidget(mp_head)
 
         mp_body = QtWidgets.QWidget()
         mp_layout = QtWidgets.QVBoxLayout(mp_body)
-        mp_layout.setContentsMargins(10, 8, 10, 10)
-        mp_layout.setSpacing(7)
+        mp_layout.setContentsMargins(10, 6, 10, 8)
+        mp_layout.setSpacing(6)
+
+        self._ctrl_tabs = QtWidgets.QTabWidget()
+        self._ctrl_tabs.currentChanged.connect(self._on_tab_changed)
+
+        # -- Tab 0: MediaPipe 5-Finger Linkage --
+        tab_mp = QtWidgets.QWidget()
+        tab_mp_lay = QtWidgets.QVBoxLayout(tab_mp)
+        tab_mp_lay.setContentsMargins(0, 4, 0, 0)
+        tab_mp_lay.setSpacing(5)
 
         finger_row = QtWidgets.QHBoxLayout()
         finger_row.setSpacing(4)
@@ -2067,10 +2181,10 @@ class MainWindow(QtWidgets.QMainWindow):
             fbtn.setObjectName("TinyBtn")
             fbtn.clicked.connect(lambda _chk=False, f=fname: self._cam_worker.request_select_finger(f))
             finger_row.addWidget(fbtn, stretch=1)
-        mp_layout.addLayout(finger_row)
+        tab_mp_lay.addLayout(finger_row)
 
         self._lbl_mp_status = self._fixed_mono_label("等待视频流...")
-        mp_layout.addWidget(self._lbl_mp_status)
+        tab_mp_lay.addWidget(self._lbl_mp_status)
 
         self._mp_val_labels: list[QtWidgets.QLabel] = []
         self._mp_raw_labels: list[QtWidgets.QLabel] = []
@@ -2079,7 +2193,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for col, (jdesc, rname) in enumerate(zip(JOINT_DESC, raw_names)):
             row = QtWidgets.QFrame()
             row.setObjectName("KvRow")
-            row.setFixedHeight(24)
+            row.setFixedHeight(23)
             rl = QtWidgets.QHBoxLayout(row)
             rl.setContentsMargins(0, 0, 0, 0)
             rl.setSpacing(6)
@@ -2101,10 +2215,92 @@ class MainWindow(QtWidgets.QMainWindow):
             rl.addWidget(lim)
             rl.addStretch(1)
             rl.addWidget(raw)
-            mp_layout.addWidget(row)
+            tab_mp_lay.addWidget(row)
             self._mp_val_labels.append(val)
             self._mp_lim_labels.append(lim)
             self._mp_raw_labels.append(raw)
+
+        self._ctrl_tabs.addTab(tab_mp, "MediaPipe 五指")
+
+        # -- Tab 1: Dual IK (Phone Orientation Sphere + MuJoCo XYZ) & FK Verification --
+        tab_ik = QtWidgets.QWidget()
+        tab_ik_lay = QtWidgets.QVBoxLayout(tab_ik)
+        tab_ik_lay.setContentsMargins(0, 4, 0, 0)
+        tab_ik_lay.setSpacing(5)
+
+        ik_src_row = QtWidgets.QHBoxLayout()
+        ik_src_row.setSpacing(4)
+        self._btn_ik_phone = QtWidgets.QPushButton("手机姿态球 IK")
+        self._btn_ik_phone.setObjectName("TinyBtn")
+        self._btn_ik_phone.setCheckable(True)
+        self._btn_ik_phone.clicked.connect(lambda: self._set_drive_source("ik_phone"))
+        self._btn_ik_pos = QtWidgets.QPushButton("空间位置 IK")
+        self._btn_ik_pos.setObjectName("TinyBtn")
+        self._btn_ik_pos.setCheckable(True)
+        self._btn_ik_pos.clicked.connect(lambda: self._set_drive_source("ik_pos"))
+        btn_adb_phone = QtWidgets.QPushButton("连接手机(ADB)")
+        btn_adb_phone.setObjectName("TinyBtn")
+        btn_adb_phone.setToolTip("执行 adb reverse 并在手机打开 IMU 遥操作网页")
+        btn_adb_phone.clicked.connect(self._on_connect_phone_imu)
+        ik_src_row.addWidget(self._btn_ik_phone)
+        ik_src_row.addWidget(self._btn_ik_pos)
+        ik_src_row.addWidget(btn_adb_phone)
+        tab_ik_lay.addLayout(ik_src_row)
+
+        traj_row = QtWidgets.QHBoxLayout()
+        traj_row.setSpacing(4)
+        self._ik_traj_btns: dict[str, QtWidgets.QPushButton] = {}
+        for pat, pat_label in (("manual", "手动XYZ"), ("circle", "画圆轨迹"), ("figure8", "8字轨迹")):
+            pbtn = QtWidgets.QPushButton(pat_label)
+            pbtn.setObjectName("TinyBtn")
+            pbtn.setCheckable(True)
+            pbtn.setChecked(pat == "manual")
+            pbtn.clicked.connect(lambda _c=False, p=pat: self._set_ik_traj(p))
+            traj_row.addWidget(pbtn, stretch=1)
+            self._ik_traj_btns[pat] = pbtn
+        btn_ik_home = QtWidgets.QPushButton("回Home")
+        btn_ik_home.setObjectName("TinyBtn")
+        btn_ik_home.clicked.connect(self._reset_ik_home)
+        traj_row.addWidget(btn_ik_home)
+        tab_ik_lay.addLayout(traj_row)
+
+        xyz_row = QtWidgets.QHBoxLayout()
+        xyz_row.setSpacing(5)
+        self._ik_xyz_spins: list[QtWidgets.QDoubleSpinBox] = []
+        xyz_ranges = ((-90.0, 90.0), (-20.0, 165.0), (25.0, 215.0))
+        for axis_name, (lo_mm, hi_mm), init_m in zip(("X", "Y", "Z"), xyz_ranges, self._ik_home_xyz_m):
+            lbl_ax = self._fixed_mono_label(axis_name, obj_name="FaintMono", width=12)
+            sp = QtWidgets.QDoubleSpinBox()
+            sp.setRange(lo_mm, hi_mm)
+            sp.setSingleStep(2.0)
+            sp.setDecimals(1)
+            sp.setSuffix("mm")
+            sp.setFixedHeight(22)
+            sp.setValue(init_m * 1000.0)
+            sp.valueChanged.connect(self._on_ik_xyz_edited)
+            xyz_row.addWidget(lbl_ax)
+            xyz_row.addWidget(sp, stretch=1)
+            self._ik_xyz_spins.append(sp)
+        tab_ik_lay.addLayout(xyz_row)
+
+        self._lbl_ik_status = self._fixed_mono_label(self._phone_srv_msg)
+        tab_ik_lay.addWidget(self._lbl_ik_status)
+
+        self._lbl_ik_tgt = self._fixed_mono_label("目标 Xd:--  Yd:--  Zd:-- mm", obj_name="SubMono")
+        self._lbl_ik_fk = self._fixed_mono_label("FK  Xf:--  Yf:--  Zf:-- mm", obj_name="MonoVal")
+        self._lbl_ik_err = self._fixed_mono_label("误差: --.- mm · 迭代:-- · κ:--", obj_name="FaintMono")
+        self._lbl_ik_q = self._fixed_mono_label("IK J1..J4: (--.-, --.-, --.-, --.-)°", obj_name="SubMono")
+        for kv_lbl in (self._lbl_ik_tgt, self._lbl_ik_fk, self._lbl_ik_err, self._lbl_ik_q):
+            row_f = QtWidgets.QFrame()
+            row_f.setObjectName("KvRow")
+            row_f.setFixedHeight(21)
+            rl = QtWidgets.QHBoxLayout(row_f)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.addWidget(kv_lbl)
+            tab_ik_lay.addWidget(row_f)
+
+        self._ctrl_tabs.addTab(tab_ik, "IK 逆解 · FK 验证")
+        mp_layout.addWidget(self._ctrl_tabs)
 
         cmd_grid = QtWidgets.QGridLayout()
         cmd_grid.setSpacing(6)
@@ -2230,7 +2426,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _bind_shortcuts(self) -> None:
         QtGui.QShortcut(QtGui.QKeySequence("R"), self, self._reset_selection)
         QtGui.QShortcut(QtGui.QKeySequence("T"), self, self._cycle_rotate)
-        QtGui.QShortcut(QtGui.QKeySequence("Z"), self, lambda: self._cam_worker.request_calibrate_zero())
+        QtGui.QShortcut(QtGui.QKeySequence("Z"), self, self._on_zero_action)
         QtGui.QShortcut(QtGui.QKeySequence("Space"), self, self._on_single_capture)
         QtGui.QShortcut(QtGui.QKeySequence("Q"), self, self.close)
         QtGui.QShortcut(QtGui.QKeySequence("Escape"), self, self.close)
@@ -2269,6 +2465,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_cad_alignment_changed(self) -> None:
         self._cad_zero_deg = [float(s.value()) for s in self._cad_offset_spins]
         self._mujoco_view.set_cad_alignment(self._cad_zero_deg, self._cad_signs)
+        self._kin.set_alignment(tuple(self._cad_zero_deg), tuple(self._cad_signs))
+        self._ik_home_xyz_m = self._kin.fk(DEFAULT_HOME_Q_DEG).tip_pos_m
         self._save_prefs()
 
     def _apply_source(self) -> None:
@@ -2293,11 +2491,105 @@ class MainWindow(QtWidgets.QMainWindow):
     def _reset_selection(self) -> None:
         self._cam_worker.request_reset_selection()
 
-    def _toggle_drive_mode(self, checked: bool) -> None:
-        self._drive_mp_preview = bool(checked)
-        self._btn_drive_mp.setText(
-            "3D驱动: MediaPipe连杆" if self._drive_mp_preview else "3D驱动: IMU实测"
-        )
+    def _on_zero_action(self) -> None:
+        if self._drive_source == "ik_phone" or self._ctrl_tabs.currentIndex() == 1:
+            if self._phone_server.tracker.calibrate_zero():
+                self._ik_last_q = DEFAULT_HOME_Q_DEG
+                self._update_ik_tick()
+                self._lbl_ik_status.setText("手机 IMU 已归零 -> 直立零位 (0,0,0,0)°")
+            else:
+                self._cam_worker.request_calibrate_zero()
+        else:
+            self._cam_worker.request_calibrate_zero()
+
+    def _on_clear_zero_action(self) -> None:
+        if self._drive_source == "ik_phone" or self._ctrl_tabs.currentIndex() == 1:
+            self._phone_server.tracker.clear_zero()
+            self._lbl_ik_status.setText("已清除手机 IMU 零偏")
+        self._cam_worker.request_clear_zero()
+
+    def _on_connect_phone_imu(self) -> None:
+        ok, msg = setup_adb_phone_bridge(port=self._phone_server.port, open_browser=True)
+        self._lbl_ik_status.setText(msg if ok else msg)
+        if ok:
+            self._set_drive_source("ik_phone")
+
+    def _set_ik_traj(self, pattern: str) -> None:
+        self._ik_traj_mode = pattern
+        for pat, btn in self._ik_traj_btns.items():
+            btn.setChecked(pat == pattern)
+        for sp in self._ik_xyz_spins:
+            sp.setReadOnly(pattern != "manual" or self._drive_source == "ik_phone")
+        if pattern != "manual":
+            self._ik_t0 = time.monotonic()
+            self._set_drive_source("ik_pos")
+
+    def _on_ik_xyz_edited(self) -> None:
+        if self._drive_source not in ("ik_pos", "ik_phone"):
+            self._set_drive_source("ik_pos")
+        self._update_ik_tick()
+
+    def _reset_ik_home(self) -> None:
+        self._set_ik_traj("manual")
+        self._ik_home_xyz_m = self._kin.fk(DEFAULT_HOME_Q_DEG).tip_pos_m
+        self._ik_last_q = DEFAULT_HOME_Q_DEG
+        for sp, m_val in zip(self._ik_xyz_spins, self._ik_home_xyz_m):
+            sp.blockSignals(True)
+            sp.setValue(m_val * 1000.0)
+            sp.blockSignals(False)
+        self._update_ik_tick()
+
+    def _on_tab_changed(self, index: int) -> None:
+        if index == 1 and self._drive_source not in ("ik_phone", "ik_pos"):
+            self._set_drive_source("ik_pos")
+        elif index == 0 and self._drive_source in ("ik_phone", "ik_pos"):
+            self._set_drive_source("mediapipe")
+
+    def _on_drive_combo_changed(self, idx: int) -> None:
+        mode = self._combo_drive.itemData(idx)
+        if mode:
+            self._set_drive_source(str(mode))
+
+    def _set_drive_source(self, source: str) -> None:
+        if source not in ("imu", "mediapipe", "ik_phone", "ik_pos"):
+            return
+        self._drive_source = source
+        idx = self._combo_drive.findData(source)
+        if idx >= 0 and self._combo_drive.currentIndex() != idx:
+            self._combo_drive.blockSignals(True)
+            self._combo_drive.setCurrentIndex(idx)
+            self._combo_drive.blockSignals(False)
+        self._btn_ik_phone.setChecked(source == "ik_phone")
+        self._btn_ik_pos.setChecked(source == "ik_pos")
+        want_tab = 1 if source in ("ik_phone", "ik_pos") else 0
+        if self._ctrl_tabs.currentIndex() != want_tab:
+            self._ctrl_tabs.blockSignals(True)
+            self._ctrl_tabs.setCurrentIndex(want_tab)
+            self._ctrl_tabs.blockSignals(False)
+        for sp in self._ik_xyz_spins:
+            sp.setReadOnly(source == "ik_phone" or self._ik_traj_mode != "manual")
+
+        if source in ("ik_phone", "ik_pos"):
+            self._cam_worker.set_paused(True)
+            if self._btn_scrcpy.isChecked() or self._scrcpy._proc is not None:
+                self._scrcpy.stop()
+                self._btn_scrcpy.setChecked(False)
+                self._scrcpy_resume_needed = True
+            self._video_view.set_status(
+                "IK 模式运行中 · 已关闭手机相机推流以释放 USB 带宽", False, clear_pixmap=True
+            )
+            self._update_ik_tick()
+        else:
+            self._mujoco_view.set_ik_markers(None, None)
+            self._cam_worker.set_paused(False)
+            if self._scrcpy_resume_needed:
+                self._scrcpy_resume_needed = False
+                self._toggle_scrcpy(True)
+
+    def _active_dispatch_telemetry(self) -> CameraTelemetry | None:
+        if self._drive_source in ("ik_phone", "ik_pos"):
+            return self._latest_cmd_telemetry
+        return self._latest_cam_telemetry
 
     def _sync_track_buttons(self) -> None:
         mode = self._tracker.mode
@@ -2316,7 +2608,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._lbl_cmd_status.setText(f"仅预览 · {self._cmd_conn_text}")
 
     def _on_single_capture(self) -> None:
-        cmds, status_text, _vals = self._tracker.trigger_single(self._latest_cam_telemetry)
+        tel = self._active_dispatch_telemetry()
+        cmds, status_text, _vals = self._tracker.trigger_single(tel)
         self._dispatch_cmds(cmds)
         self._sync_track_buttons()
         self._lbl_cmd_status.setText(status_text)
@@ -2326,13 +2619,87 @@ class MainWindow(QtWidgets.QMainWindow):
             cmds = self._tracker.set_mode("continuous")
             self._dispatch_cmds(cmds)
             self._sync_track_buttons()
-            tel = self._latest_cam_telemetry
+            tel = self._active_dispatch_telemetry()
             if tel is not None and tel.selection_state == "locked" and tel.target_deg is not None:
                 self._lbl_cmd_status.setText("持续追踪已开启 · 正在连续下发")
             else:
-                self._lbl_cmd_status.setText("持续追踪待命中 · 请先点击画面手指锁定")
+                self._lbl_cmd_status.setText("持续追踪待命中 · 请先选定目标姿态")
         else:
             self._set_idle_mode()
+
+    def _update_ik_tick(self) -> None:
+        now = time.monotonic()
+        src = self._drive_source
+        if src == "ik_phone":
+            sample = self._phone_server.tracker.latest()
+            if sample is not None and (now - sample.stamp_s) < 1.5:
+                tgt = phone_spherical_target(
+                    self._kin, sample.pitch_deg, sample.yaw_deg, sample.roll_deg
+                )
+                self._lbl_ik_status.setText(
+                    f"手机IMU {sample.hz:3.0f}Hz · P:{sample.pitch_deg:+4.0f}° Y:{sample.yaw_deg:+4.0f}° R:{sample.roll_deg:+4.0f}°"
+                )
+            else:
+                tgt = self._ik_home_xyz_m
+                self._lbl_ik_status.setText(
+                    f"{self._phone_srv_msg} · 等待手机数据 (http://localhost:{self._phone_server.port})"
+                )
+            for sp, m_val in zip(self._ik_xyz_spins, tgt):
+                sp.blockSignals(True)
+                sp.setValue(m_val * 1000.0)
+                sp.blockSignals(False)
+        else:
+            if self._ik_traj_mode in ("circle", "figure8"):
+                tgt = workspace_trajectory_target(
+                    self._kin, self._ik_traj_mode, now - self._ik_t0
+                )
+                for sp, m_val in zip(self._ik_xyz_spins, tgt):
+                    sp.blockSignals(True)
+                    sp.setValue(m_val * 1000.0)
+                    sp.blockSignals(False)
+                self._lbl_ik_status.setText(f"空间轨迹 IK · {self._ik_traj_mode}")
+            else:
+                tgt = tuple(sp.value() / 1000.0 for sp in self._ik_xyz_spins)
+                self._lbl_ik_status.setText("空间目标位置 IK (手动 XYZ)")
+
+        ik = self._kin.solve_ik(tgt, q_init_deg=self._ik_last_q)
+        self._ik_last_q = ik.q_deg
+        xd, yd, zd = (v * 1000.0 for v in ik.target_pos_m)
+        xf, yf, zf = (v * 1000.0 for v in ik.fk.tip_pos_m)
+        self._lbl_ik_tgt.setText(f"目标 Xd:{xd:+5.1f} Yd:{yd:+5.1f} Zd:{zd:+5.1f}mm")
+        self._lbl_ik_fk.setText(f"FK  Xf:{xf:+5.1f} Yf:{yf:+5.1f} Zf:{zf:+5.1f}mm")
+        self._lbl_ik_err.setText(
+            f"误差:{ik.error_m * 1000.0:4.2f}mm · k={ik.iterations:2d} · κ={ik.fk.jacobian_cond:4.1f}"
+        )
+        q1, q2, q3, q4 = ik.q_deg
+        self._lbl_ik_q.setText(f"IK J: ({q1:+5.1f},{q2:+5.1f},{q3:+5.1f},{q4:+5.1f})°")
+
+        ik_tel = CameraTelemetry(
+            fps=30.0, width=0, height=0, hand_count=1,
+            selection_state="locked", handedness="IK",
+            finger=("phone_sphere" if src == "ik_phone" else "target_xyz"),
+            cycles=0, target_deg=ik.q_deg, preview_deg=ik.q_deg,
+            raw_angles_deg=ik.q_deg, source_label=src, palm_ok=True,
+        )
+        self._latest_cmd_telemetry = ik_tel
+
+        if src in ("ik_phone", "ik_pos"):
+            self._mujoco_view.set_ik_markers(ik.target_pos_m, ik.fk.tip_pos_m)
+            self._mujoco_view.set_imu_pose(
+                [math.radians(v) for v in ik.q_deg],
+                [True, True, True, True],
+                is_live=True,
+                hz=30.0,
+                status_text=f"{'手机球面' if src == 'ik_phone' else '空间目标'} IK (err={ik.error_m * 1000.0:.2f}mm)",
+            )
+            stream_cmd = self._tracker.on_telemetry(ik_tel, now)
+            if stream_cmd is not None:
+                self._cmd_worker.send_command(stream_cmd)
+                if stream_cmd.get("cmd") == "stream":
+                    d = stream_cmd["deg"]
+                    self._lbl_cmd_status.setText(
+                        f"IK持续 -> [{d[0]:+.1f},{d[1]:+.1f},{d[2]:+.1f},{d[3]:+.1f}]°"
+                    )
 
     def _on_emergency_stop(self) -> None:
         cmds = self._tracker.emergency_stop()
@@ -2344,6 +2711,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot(QtGui.QImage, object)
     def _on_camera_frame(self, image: QtGui.QImage, tel: CameraTelemetry) -> None:
+        if self._drive_source in ("ik_phone", "ik_pos"):
+            return
         self._latest_cam_telemetry = tel
         self._video_view.set_frame(image, tel)
         palm_tag = "5F基座OK" if tel.palm_ok else "需五指入镜"
@@ -2389,7 +2758,7 @@ class MainWindow(QtWidgets.QMainWindow):
             else:
                 self._mp_raw_labels[idx].setText(f"原{raw_names[idx]}:  --.-°")
 
-        if self._drive_mp_preview and vals is not None:
+        if self._drive_source == "mediapipe" and vals is not None:
             self._mujoco_view.set_imu_pose(
                 [math.radians(v) for v in vals],
                 [True, True, True, True],
@@ -2398,16 +2767,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 status_text=f"MediaPipe 四连杆预览 ({tel.handedness or ''} {tel.finger or 'index'})",
             )
 
-        stream_cmd = self._tracker.on_telemetry(tel, time.monotonic())
-        if stream_cmd is not None:
-            self._cmd_worker.send_command(stream_cmd)
-            if stream_cmd.get("cmd") == "stream":
-                d = stream_cmd["deg"]
-                self._lbl_cmd_status.setText(
-                    f"持续下发 -> [{d[0]:+.1f}, {d[1]:+.1f}, {d[2]:+.1f}, {d[3]:+.1f}]°"
-                )
-            elif stream_cmd.get("cmd") == "release":
-                self._lbl_cmd_status.setText("持续追踪: 目标丢失，已释放停止")
+        if self._drive_source not in ("ik_phone", "ik_pos"):
+            stream_cmd = self._tracker.on_telemetry(tel, time.monotonic())
+            if stream_cmd is not None:
+                self._cmd_worker.send_command(stream_cmd)
+                if stream_cmd.get("cmd") == "stream":
+                    d = stream_cmd["deg"]
+                    self._lbl_cmd_status.setText(
+                        f"持续下发 -> [{d[0]:+.1f}, {d[1]:+.1f}, {d[2]:+.1f}, {d[3]:+.1f}]°"
+                    )
+                elif stream_cmd.get("cmd") == "release":
+                    self._lbl_cmd_status.setText("持续追踪: 目标丢失，已释放停止")
 
     @QtCore.Slot(str, bool)
     def _on_camera_status(self, message: str, ok: bool) -> None:
@@ -2454,7 +2824,7 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self._lbl_imu_status.setText(status)
         self._refresh_top_pill()
-        if not self._drive_mp_preview:
+        if self._drive_source == "imu":
             self._mujoco_view.set_imu_pose(
                 pos_rad, valid, is_live=True, hz=self._imu_hz, status_text=status
             )
@@ -2517,22 +2887,25 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_imu_status(self, message: str, ok: bool) -> None:
         self._imu_conn_text = message
         self._lbl_imu_status.setText(message)
-        if not self._drive_mp_preview and (not ok or self._imu_last_recv == 0.0):
+        if self._drive_source == "imu" and (not ok or self._imu_last_recv == 0.0):
             self._mujoco_view.set_imu_status(message, is_live=False)
 
     def _on_render_tick(self) -> None:
         if self._imu_last_recv > 0 and (time.monotonic() - self._imu_last_recv) > 0.8:
             stale_msg = f"IMU 数据超时 (>0.8s) · {self._imu_conn_text}"
             self._lbl_imu_status.setText(stale_msg)
-            if not self._drive_mp_preview:
+            if self._drive_source == "imu":
                 self._mujoco_view.set_imu_status(stale_msg, is_live=False)
             self._imu_last_recv = 0.0
             self._refresh_top_pill()
+        if self._drive_source in ("ik_phone", "ik_pos"):
+            self._update_ik_tick()
         self._mujoco_view.tick_render()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
         self._render_timer.stop()
         self._dispatch_cmds(self._tracker.set_mode("idle"))
+        self._phone_server.stop()
         self._cam_worker.stop()
         self._imu_worker.stop()
         self._cmd_worker.stop()
@@ -2569,6 +2942,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rmw", default="rmw_fastrtps_cpp", help="RMW_IMPLEMENTATION (default: rmw_fastrtps_cpp)")
     parser.add_argument("--imu-topic", default="/finger/imu_chain/state", help="ROS 2 JointState topic from IMU estimator")
     parser.add_argument("--diag-topic", default="/finger/imu_chain/diagnostics", help="ROS 2 DiagnosticArray topic")
+    parser.add_argument("--phone-imu-port", type=int, default=8765,
+                        help="Local HTTP/WebSocket port for phone IMU orientation (0 for ephemeral)")
     parser.add_argument("--snapshot-out", type=Path, default=None,
                         help="Save a screenshot of the window after --snapshot-delay-ms and exit (for verification)")
     parser.add_argument("--snapshot-delay-ms", type=int, default=2200,

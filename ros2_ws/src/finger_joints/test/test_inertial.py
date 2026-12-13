@@ -53,10 +53,20 @@ class TestChain(unittest.TestCase):
 
     def test_horizontal_start_does_not_invent_j2(self):
         self.samples([90, 10, 0, 0], count=60)
-        self.assertFalse(self.f.valid)
+        self.assertTrue(self.f.valid)
         self.assertLess(self.f.lever[1], MIN_LEVER)
+        self.assertAlmostEqual(np.degrees(self.f.angle[0]), 90., delta=1.)
+        self.assertAlmostEqual(np.degrees(self.f.angle[1]), 0., delta=1e-6)
+        self.stamp += 300_000_000
         self.samples([0]*4, count=100)
         self.assertTrue(self.f.valid)
+        np.testing.assert_allclose(np.degrees(self.f.angle), [0, 0, 0, 0], atol=.5)
+
+    def test_bent_j1_startup_seeds_all_joints_when_j2_weak(self):
+        self.samples([67, 0, 0, 0], count=60)
+        self.assertTrue(self.f.valid)
+        self.assertLess(self.f.lever[1], MIN_LEVER)
+        np.testing.assert_allclose(np.degrees(self.f.angle), [67, 0, 0, 0], atol=.5)
 
     def test_cross_weak_region_after_initialization(self):
         self.samples([0]*4, count=60)
