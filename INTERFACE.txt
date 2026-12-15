@@ -1,0 +1,129 @@
+Finger control interface
+========================
+
+本文件记录两套外部接口：手机 BLE 和网页 dashboard。两者都只调用现有 ROS 节点的话题，不改变后端节点逻辑。
+
+1. BLE（ESP32-S3 NUS）
+--------------------
+设备名：finger_esp32
+
+Service UUID:
+  6e400001-b5a3-f393-e0a9-e50e24dcca9e
+
+RX（Write）:
+  6e400002-b5a3-f393-e0a9-e50e24dcca9e
+
+TX（Notify）:
+  6e400003-b5a3-f393-e0a9-e50e24dcca9e
+
+数据格式：UTF-8 文本，不要用 Hex。
+
+目标：
+  T j1 j2 j3 j4
+
+- 四个值是 J1..J4 的绝对角度，单位度。
+- nan 表示跳过该轴。
+- 值之间用空格或逗号分隔。
+- 超出主机 travel 的目标会被 pose_controller 拒绝。
+
+停止：
+  S
+
+- 本地 stopAll + disarm，并向主机发 /finger/pose/stop。
+
+TX 通知（约 10 Hz）：
+  J1=.. J2=.. J3=.. J4=.. armed=.. fault=.. link=.. src=host|model
+
+- src=host：主机 /finger/pose/state 的视觉估计。
+- src=model：固件 /finger/motors/state 的死推算模型。
+- link=wifi|agent|connected：micro-ROS 链路状态。
+
+BLE 目标不会直接驱动电机；它发布 /finger/pose/target，由主机 pose_controller 执行。
+BLE 断连或 S 会停止并 disarm；重新连接后需要重新发送 T。
+
+2. Dashboard HTTP API
+---------------------
+启动（在 finger-ros 容器内，ROS_DOMAIN_ID=42，RMW_IMPLEMENTATION=rmw_fastrtps_cpp）：
+  python3 tools/finger_dashboard.py --host 0.0.0.0 --port 8080
+
+浏览器：
+  http://<主机IP>:8080/
+
+GET /api/state
+  返回 JSON，字段：
+  - pose: positions_deg[4], status, result, updated
+  - joints: J1..J4 -> estimate_deg, source, vision_update,
+            diagnostic_level, diagnostic_message, target_status, updated
+  - firmware: armed, fault, model_deg[4], updated
+  - tags: [{id, family, center:[x,y], margin}], tags_updated
+  - imu: [{channel, state, address, who, sequence}]
+  - fault_log: [{time, ts, source, level, message}]；ts 为 epoch 秒，页面按本地时间显示
+  - feedback_sources: ["all","fused","optical","imu_gravity","unavailable"]
+  - travel: {J1:[low,high], ...}
+
+POST /api/target
+  Body:
+    {"angles":[20,-5,0,10]}
+  - 4 个元素，单位度。
+  - null 或 "nan" 表示跳过该轴。
+  - 服务器按内置 bench travel 检查：
+      J1 -90..90, J2 -10..30, J3 0..90, J4 -90..90
+  - 通过后发布 /finger/pose/target（Float64MultiArray）。
+  - 返回 {"ok":true} 或 400 + 错误文本。
+
+POST /api/stop
+  发布 /finger/pose/stop（Bool true）。
+  pose_controller 停止当前动作并触发固件 stop/disarm。
+
+POST /api/arm
+  Body:
+    {"armed":true}
+  发布 /finger/arm（Bool）。pose_controller 也会在合法目标时自动 arm。
+  返回 {"ok":true}。
+
+3. ROS 话题映射
+---------------
+反馈/状态：
+  /finger/pose/state            sensor_msgs/JointState   主机视觉估计，rad
+  /finger/j1..j4/estimate       sensor_msgs/JointState   单轴估计，rad
+  /finger/j1..j4/diagnostics    diagnostic_msgs/DiagnosticArray
+                                  estimate_source: fused|optical|imu_gravity|unavailable
+                                  vision_update, vision_rad, vision_sigma_rad, ...
+  /finger/motors/state          sensor_msgs/JointState   固件死推算模型，rad
+  /finger/motors/armed          std_msgs/Bool            固件 arm 锁存
+  /finger/motors/fault          std_msgs/Bool            固件 fault
+  /finger/imu/status            std_msgs/UInt32MultiArray 4x[state,address,who,sequence]
+  /finger/tags                  apriltag_msgs/AprilTagDetectionArray
+  /finger/pose/status           std_msgs/String
+  /finger/pose/result           std_msgs/String          transient local
+
+目标/停止：
+  /finger/pose/target           std_msgs/Float64MultiArray  4 个绝对角度（度），NaN 跳过
+  /finger/pose/stop             std_msgs/Bool
+  /finger/arm                   std_msgs/Bool
+  /finger/j1..j4/target_deg     std_msgs/Float64        单轴目标（度），dashboard 不直接用
+  /finger/stop                  std_srvs/Trigger         固件立即停止（由 pose_controller STOP 调用）
+
+4. 反馈类型
+-----------
+- 正常混合：fused（IMU+EKF+AprilTag）-> optical（相邻 tag）-> unavailable。
+- J1 纯视觉：--vision-only / j1_vision_only:=true，diagnostics 显示 optical。
+- J2 纯 IMU：--imu-only / j2_imu_only:=true，diagnostics 显示 imu_gravity。
+- 模式由 control.launch.py 启动参数决定；dashboard 的“反馈类型”下拉只筛选显示，
+  不会在运行时切换节点模式（后端逻辑不改）。
+
+5. 故障日志
+-----------
+dashboard 汇总以下来源到 fault_log：
+- /finger/j1..j4/diagnostics 的 WARN/ERROR/STALE 状态
+- /finger/pose/status 和 /finger/pose/result
+- /finger/j1..j4/target_status
+- /finger/motors/fault 变化
+- /finger/imu/status 中 state != 0 的通道
+
+6. 角度与单位
+-------------
+- HTTP/BLE 目标：度。
+- ROS JointState position：弧度；dashboard 转成度显示。
+- 固件 /finger/motors/state 是模型值，不是编码器反馈。
+- 无软件机械限位；bench travel 只是主机配置，物理端停仍需人工保证。

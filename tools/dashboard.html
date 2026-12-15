@@ -1,0 +1,1055 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>手指机械臂控制台</title>
+<style>
+  :root {
+    --paper: #f2ede3;
+    --paper-2: #e9e2d4;
+    --ink: #171614;
+    --ink-2: #3b3832;
+    --muted: #3f3a31;
+    --line: #c9c1b2;
+    --line-strong: #171614;
+    --red: #c63b2a;
+    --blue: #1e3a8a;
+    --green: #2f6b4f;
+    --yellow: #b58614;
+    --display: "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+    --sans: "Helvetica Neue", Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: "SFMono-Regular", Menlo, Consolas, "PingFang SC", monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    overflow-x: hidden;
+    color: var(--ink);
+    background: var(--paper);
+    font: 16px/1.55 var(--sans);
+  }
+  ::selection { background: var(--red); color: var(--paper); }
+  button:focus-visible, select:focus-visible, input:focus-visible {
+    outline: 2px solid var(--red);
+    outline-offset: 2px;
+  }
+
+  /* 水印：后现代拼贴，压在版面上，极低透明度 */
+  .watermark {
+    position: fixed;
+    inset: 0;
+    z-index: 35;
+    pointer-events: none;
+    overflow: hidden;
+    opacity: .08;
+    mix-blend-mode: multiply;
+    color: var(--ink);
+  }
+  .watermark span {
+    position: absolute;
+    display: block;
+    font-family: var(--sans);
+    font-weight: 700;
+    line-height: .78;
+    letter-spacing: .02em;
+    white-space: nowrap;
+  }
+  .wm { display: inline-flex; align-items: baseline; }
+  .wm i { display: inline-block; font-style: normal; line-height: .78; }
+  .wm-wyy { top: 46%; left: 50%; font-size: clamp(50px, 8vw, 128px); transform: translate(-50%, -50%) rotate(-11deg); }
+  .wm-zcb { top: 38%; right: 3%; font-size: clamp(34px, 5.5vw, 92px); transform: rotate(7deg); }
+  .wm-lzs { bottom: 5%; left: 3%; font-size: clamp(58px, 10vw, 164px); transform: rotate(4deg); }
+  .wm-csy { top: 16%; right: 8%; font-size: clamp(26px, 4vw, 62px); transform: rotate(-6deg); letter-spacing: .08em; }
+  .wm-thz {
+    top: 24%; left: 2%;
+    flex-direction: column;
+    align-items: center;
+    font-size: clamp(30px, 5vw, 78px);
+    transform: rotate(2deg);
+  }
+  .wm-cyl { bottom: 9%; right: 4%; font-size: clamp(44px, 7vw, 112px); transform: rotate(-10deg); }
+
+  .wm-wyy i:nth-child(1) { color: var(--red); transform: rotate(-7deg) translateY(-.03em); }
+  .wm-wyy i:nth-child(2) { color: var(--ink); transform: rotate(4deg) translateY(.04em); }
+  .wm-wyy i:nth-child(3) { color: var(--blue); transform: rotate(-2deg) translateX(-.02em); }
+  .wm-zcb i:nth-child(1) { color: var(--ink); transform: rotate(-4deg) translateY(.02em); }
+  .wm-zcb i:nth-child(2) { color: var(--green); transform: rotate(5deg) translateY(-.03em); }
+  .wm-zcb i:nth-child(3) { color: var(--red); transform: rotate(-3deg) translateY(.03em); }
+  .wm-lzs i:nth-child(1) { color: var(--blue); transform: rotate(5deg) translateY(-.02em); }
+  .wm-lzs i:nth-child(2) { color: var(--red); transform: rotate(-6deg) translateY(.03em); }
+  .wm-lzs i:nth-child(3) { color: var(--ink); transform: rotate(3deg) translateX(.02em); }
+  .wm-csy i:nth-child(1) { color: var(--red); transform: rotate(-5deg) translateY(.02em); }
+  .wm-csy i:nth-child(2) { color: var(--ink); transform: rotate(4deg) translateY(-.02em); }
+  .wm-csy i:nth-child(3) { color: var(--green); transform: rotate(-2deg) translateX(.02em); }
+  .wm-thz i:nth-child(1) { color: var(--ink); transform: rotate(-4deg); }
+  .wm-thz i:nth-child(2) { color: var(--red); transform: rotate(4deg) translateX(.03em); }
+  .wm-thz i:nth-child(3) { color: var(--blue); transform: rotate(-3deg) translateX(-.02em); }
+  .wm-cyl i:nth-child(1) { color: var(--green); transform: rotate(-5deg) translateY(.02em); }
+  .wm-cyl i:nth-child(2) { color: var(--red); transform: rotate(4deg) translateY(-.02em); }
+  .wm-cyl i:nth-child(3) { color: var(--ink); transform: rotate(-2deg) translateX(.02em); }
+
+  /* 纸张颗粒 */
+  .paper-grain {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    pointer-events: none;
+    opacity: .1;
+    background-image: radial-gradient(rgba(23, 22, 20, .55) .45px, transparent .55px);
+    background-size: 3px 3px;
+  }
+
+  .masthead {
+    position: relative;
+    z-index: 20;
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: 14px 22px 0;
+    background: rgba(242, 237, 227, .94);
+    border-left: 1px solid var(--ink);
+    border-right: 1px solid var(--ink);
+    border-bottom: 2px solid var(--ink);
+  }
+  .masthead-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding-bottom: 12px;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+  .masthead-title h1 {
+    margin: 0;
+    font-family: var(--sans);
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: -.02em;
+    line-height: 1.1;
+  }
+  .brand-sub { font-size: 13px; font-weight: 500; color: var(--muted); }
+  .title-dot { color: var(--red); }
+  .masthead-status {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  .masthead-meta {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 0 7px;
+    border-top: 1px solid var(--line);
+    font-family: var(--mono);
+    font-size: 13px;
+    letter-spacing: .02em;
+    color: var(--muted);
+  }
+  .conn {
+    margin-left: auto;
+    font-family: var(--sans);
+    font-size: 13px;
+    letter-spacing: .01em;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  .stamp {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border: 1px solid var(--ink);
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: .01em;
+    white-space: nowrap;
+  }
+  .stamp .dot { width: 6px; height: 6px; background: currentColor; }
+  .stamp.ok { color: var(--green); border-color: var(--green); }
+  .stamp.warn { color: var(--yellow); border-color: var(--yellow); }
+  .stamp.bad { color: var(--red); border-color: var(--red); }
+  .stamp.muted { color: var(--muted); border-color: var(--line); }
+
+  main {
+    position: relative;
+    z-index: 10;
+    max-width: 1400px;
+    margin: 0 auto;
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    border: 1px solid var(--ink);
+    border-top: 0;
+  }
+  .panel {
+    position: relative;
+    min-width: 0;
+    padding: 22px;
+    background: rgba(242, 237, 227, .93);
+    border-right: 1px solid var(--ink);
+    border-bottom: 1px solid var(--ink);
+  }
+  .panel.focus { background: #f7f2e7; }
+  .panel.focus::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 3px;
+    background: var(--red);
+  }
+  .span-4 { grid-column: span 4; }
+  .span-5 { grid-column: span 5; }
+  .span-6 { grid-column: span 6; }
+  .span-7 { grid-column: span 7; }
+  .span-8 { grid-column: span 8; }
+  .span-12 { grid-column: span 12; }
+
+  .panel-head {
+    display: grid;
+    grid-template-columns: 34px 1fr auto;
+    gap: 10px;
+    align-items: center;
+    padding-bottom: 12px;
+    margin-bottom: 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  .index {
+    font-family: var(--sans);
+    font-weight: 700;
+    font-size: 20px;
+    line-height: 1;
+    color: var(--red);
+  }
+  .panel-title h2 {
+    margin: 0;
+    font-family: var(--sans);
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -.01em;
+    line-height: 1.2;
+  }
+  .panel.focus .panel-title h2 { font-size: 24px; }
+  .panel-title p {
+    margin: 4px 0 0;
+    font-family: var(--sans);
+    font-size: 14px;
+    color: var(--muted);
+  }
+
+  .joint-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+  .joint-input {
+    min-width: 0;
+    padding: 14px 14px 12px;
+    border-right: 1px solid var(--line);
+    transition: opacity .15s;
+  }
+  .joint-input:last-child { border-right: 0; }
+  .joint-input.skipped { opacity: .42; }
+  .joint-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+  .joint-name { font-family: var(--sans); font-size: 20px; font-weight: 700; }
+  .travel {
+    font-family: var(--mono);
+    font-size: 14px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .value-row {
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    margin-top: 6px;
+    padding: 4px 8px 2px;
+    border: 1px solid var(--line);
+    background: #fffdf8;
+  }
+  .value-row:focus-within {
+    border-color: var(--red);
+    box-shadow: inset 0 0 0 1px var(--red);
+  }
+  input.num {
+    width: 100%;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 46px;
+    font-weight: 700;
+    line-height: 1.05;
+    font-variant-numeric: tabular-nums;
+  }
+  input.num:focus { outline: none; }
+  input.num::placeholder { color: #9a9284; }
+  .unit { font-family: var(--mono); font-size: 14px; color: var(--muted); }
+  .slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 28px;
+    margin: 10px 0;
+    background: transparent;
+    cursor: pointer;
+  }
+  .slider::-webkit-slider-runnable-track { height: 5px; background: var(--ink); }
+  .slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 20px;
+    height: 24px;
+    margin-top: -10px;
+    border: 2px solid var(--ink);
+    border-radius: 0;
+    background: var(--red);
+  }
+  .slider::-moz-range-track { height: 5px; background: var(--ink); }
+  .slider::-moz-range-thumb {
+    width: 20px;
+    height: 24px;
+    border: 2px solid var(--ink);
+    border-radius: 0;
+    background: var(--red);
+  }
+  .skip {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--sans);
+    font-size: 14px;
+    color: var(--ink-2);
+    cursor: pointer;
+  }
+  .skip input { width: 17px; height: 17px; }
+  .skip input { accent-color: var(--red); }
+
+  .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+  .btn {
+    min-height: 44px;
+    padding: 11px 18px;
+    border: 1px solid var(--ink);
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 3px 3px 0 var(--ink);
+    transition: transform .12s, box-shadow .12s, background .12s, color .12s;
+  }
+  .btn:hover { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--ink); }
+  .btn.primary { background: var(--red); color: var(--paper); font-weight: 700; }
+  .btn.danger { background: var(--ink); color: var(--paper); }
+  .btn.dark { background: var(--blue); color: var(--paper); }
+  .btn.small { min-height: 34px; padding: 6px 11px; font-size: 12px; box-shadow: 2px 2px 0 var(--ink); }
+
+  .meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 18px;
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px dotted var(--line);
+    font-family: var(--sans);
+    font-size: 14px;
+    color: var(--muted);
+  }
+  .meta-row b { color: var(--ink); font-weight: 600; }
+  .hint {
+    margin: 12px 0 0;
+    padding-top: 10px;
+    border-top: 1px dotted var(--line);
+    font-size: 14px;
+    line-height: 1.6;
+    color: var(--muted);
+  }
+
+  .select-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 0 0 12px;
+    font-family: var(--sans);
+    font-size: 14px;
+    color: var(--muted);
+  }
+  select {
+    min-width: 150px;
+    padding: 8px 10px;
+    border: 1px solid var(--ink);
+    border-radius: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .kv { display: grid; grid-template-columns: 104px 1fr; gap: 0; font-size: 15px; }
+  .kv .k, .kv .v {
+    padding: 10px 0;
+    border-bottom: 1px dotted var(--line);
+  }
+  .kv .k { font-family: var(--sans); font-size: 14px; color: var(--muted); }
+  .kv .v { font-family: var(--mono); font-size: 14px; font-variant-numeric: tabular-nums; word-break: break-word; }
+  .source-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px dotted var(--line);
+  }
+  .source-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 6px;
+    border: 1px solid currentColor;
+    color: var(--muted);
+    font-family: var(--sans);
+    font-size: 14px;
+    white-space: nowrap;
+  }
+  .source-chip::before { content: ""; width: 5px; height: 5px; background: currentColor; }
+  .source-chip.optical { color: var(--green); }
+  .source-chip.fused { color: var(--blue); }
+  .source-chip.imu_gravity { color: var(--yellow); }
+  .source-chip.unavailable { color: var(--red); }
+  .sensor-line {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px dotted var(--line);
+    font-size: 14px;
+    color: var(--ink-2);
+  }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 15px; }
+  th {
+    padding: 10px;
+    border-bottom: 1px solid var(--ink);
+    color: var(--muted);
+    font-family: var(--sans);
+    font-size: 14px;
+    font-weight: 600;
+    text-align: left;
+    white-space: nowrap;
+  }
+  td { padding: 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  tr:last-child td { border-bottom: 0; }
+  td.num { font-family: var(--mono); font-size: 15px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td.mono { font-family: var(--mono); font-size: 14px; }
+  .empty {
+    padding: 22px 8px !important;
+    color: var(--muted);
+    font-family: var(--sans);
+    font-size: 16px;
+    text-align: center;
+  }
+  .src {
+    display: inline-block;
+    padding: 2px 7px;
+    border: 1px solid currentColor;
+    color: var(--muted);
+    font-family: var(--sans);
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .src-fused { color: var(--blue); }
+  .src-optical { color: var(--green); }
+  .src-imu_gravity { color: var(--yellow); }
+  .src-unavailable { color: var(--red); }
+  .diag-ok { color: var(--green); }
+  .diag-warn { color: var(--yellow); }
+  .diag-bad { color: var(--red); }
+  .diag-muted { color: var(--muted); }
+  .state-ok { color: var(--green); }
+  .state-bad { color: var(--red); }
+
+  .log { display: flex; flex-direction: column; max-height: 380px; overflow: auto; }
+  .log-item {
+    display: grid;
+    grid-template-columns: 72px 112px 1fr;
+    gap: 12px;
+    align-items: baseline;
+    padding: 9px 0 9px 12px;
+    border-left: 3px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    font-size: 15px;
+  }
+  .log-item:last-child { border-bottom: 0; }
+  .log-item.ok { border-left-color: var(--green); }
+  .log-item.warn { border-left-color: var(--yellow); }
+  .log-item.bad { border-left-color: var(--red); }
+  .log-time { font-family: var(--mono); font-size: 13px; color: var(--muted); }
+  .log-source { font-family: var(--sans); font-size: 14px; color: var(--muted); }
+  .log-message { color: var(--ink); word-break: break-word; }
+
+  .toast {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    z-index: 60;
+    max-width: min(420px, 82vw);
+    padding: 11px 14px;
+    border: 1px solid var(--red);
+    background: var(--ink);
+    color: var(--paper);
+    box-shadow: 5px 5px 0 var(--red);
+    font-family: var(--sans);
+    font-size: 15px;
+    font-weight: 600;
+    opacity: 0;
+    transform: translateY(8px);
+    transition: opacity .18s, transform .18s;
+    pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.err { background: var(--red); border-color: var(--ink); box-shadow: 5px 5px 0 var(--ink); }
+
+  @media (max-width: 1100px) {
+    .span-4, .span-5, .span-6, .span-7, .span-8 { grid-column: span 12; }
+    .joint-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .joint-input:nth-child(2) { border-right: 0; }
+    .joint-input:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
+    .masthead-title h1 { font-size: 24px; }
+    .wm-wyy { top: 42%; font-size: 12vw; }
+    .wm-lzs { font-size: 14vw; }
+    .wm-cyl { font-size: 10vw; }
+    .wm-zcb { font-size: 8vw; }
+    .wm-csy { font-size: 6vw; }
+    .wm-thz { top: 22%; left: 2%; font-size: 7vw; }
+  }
+  @media (max-width: 720px) {
+    .masthead { padding: 12px 14px 0; }
+    .masthead-title { padding: 12px 0 10px; }
+    .masthead-title h1 { font-size: 22px; }
+    .masthead-meta { font-size: 12px; }
+    .panel { padding: 15px 14px 17px; }
+    .panel-head { grid-template-columns: 36px 1fr auto; gap: 9px; }
+    .index { font-size: 24px; }
+    .panel-title h2 { font-size: 21px; }
+    .joint-grid { grid-template-columns: 1fr; }
+    .joint-input { border-right: 0; border-bottom: 1px solid var(--line); }
+    .joint-input:last-child { border-bottom: 0; }
+    .joint-input:nth-child(2) { border-right: 0; }
+    .joint-input:nth-child(-n+2) { border-bottom: 1px solid var(--line); }
+    .actions .btn { flex: 1 1 auto; }
+    .kv { grid-template-columns: 78px 1fr; }
+    .log-item { grid-template-columns: 1fr; gap: 2px; }
+    .wm-wyy { top: 40%; font-size: 15vw; }
+    .wm-lzs { bottom: 3%; font-size: 18vw; }
+    .wm-cyl { font-size: 13vw; }
+    .wm-zcb { font-size: 10vw; }
+    .wm-csy { top: 12%; font-size: 7vw; }
+    .wm-thz { top: 18%; left: 1%; font-size: 8vw; }
+    .conn { width: 100%; margin-left: 0; }
+    .table-wrap table { min-width: 560px; }
+  }
+</style>
+</head>
+<body>
+<div class="watermark" aria-hidden="true">
+  <span class="wm wm-wyy"><i>W</i><i>y</i><i>y</i></span>
+  <span class="wm wm-zcb"><i>Z</i><i>c</i><i>b</i></span>
+  <span class="wm wm-lzs"><i>L</i><i>z</i><i>s</i></span>
+  <span class="wm wm-csy"><i>C</i><i>s</i><i>y</i></span>
+  <span class="wm wm-thz"><i>T</i><i>h</i><i>z</i></span>
+  <span class="wm wm-cyl"><i>C</i><i>y</i><i>l</i></span>
+</div>
+<div class="paper-grain" aria-hidden="true"></div>
+
+<header class="masthead">
+  <div class="masthead-title">
+    <div class="brand">
+      <h1>手指机械臂<span class="title-dot">.</span></h1>
+      <span class="brand-sub">控制台</span>
+    </div>
+    <div class="masthead-status">
+      <span id="badgeArmed" class="stamp muted"><i class="dot"></i>未使能</span>
+      <span id="badgeFault" class="stamp ok"><i class="dot"></i>无故障</span>
+      <span id="badgePose" class="stamp muted"><i class="dot"></i>位姿 --</span>
+    </div>
+  </div>
+  <div class="masthead-meta">
+    <span>视觉闭环 · 四关节 · 绝对角度</span>
+    <span id="lastUpdate" class="conn">等待数据</span>
+  </div>
+</header>
+
+<main>
+  <section class="panel span-8 focus">
+    <div class="panel-head">
+      <span class="index">01</span>
+      <div class="panel-title">
+        <h2>目标位置</h2>
+        <p>先设角度再发送；绝对角度，单位度</p>
+      </div>
+    </div>
+
+    <div class="joint-grid">
+      <div class="joint-input" id="joint0">
+        <div class="joint-top"><span class="joint-name">J1</span><span class="travel" id="travel0">[-90, 90]</span></div>
+        <div class="value-row"><input id="t0" class="num" type="number" step="0.1" inputmode="decimal" placeholder="--"><span class="unit">°</span></div>
+        <input id="r0" class="slider" type="range" step="0.1">
+        <label class="skip"><input id="skip0" type="checkbox"> 跳过</label>
+      </div>
+      <div class="joint-input" id="joint1">
+        <div class="joint-top"><span class="joint-name">J2</span><span class="travel" id="travel1">[-10, 30]</span></div>
+        <div class="value-row"><input id="t1" class="num" type="number" step="0.1" inputmode="decimal" placeholder="--"><span class="unit">°</span></div>
+        <input id="r1" class="slider" type="range" step="0.1">
+        <label class="skip"><input id="skip1" type="checkbox"> 跳过</label>
+      </div>
+      <div class="joint-input" id="joint2">
+        <div class="joint-top"><span class="joint-name">J3</span><span class="travel" id="travel2">[0, 90]</span></div>
+        <div class="value-row"><input id="t2" class="num" type="number" step="0.1" inputmode="decimal" placeholder="--"><span class="unit">°</span></div>
+        <input id="r2" class="slider" type="range" step="0.1">
+        <label class="skip"><input id="skip2" type="checkbox"> 跳过</label>
+      </div>
+      <div class="joint-input" id="joint3">
+        <div class="joint-top"><span class="joint-name">J4</span><span class="travel" id="travel3">[-90, 90]</span></div>
+        <div class="value-row"><input id="t3" class="num" type="number" step="0.1" inputmode="decimal" placeholder="--"><span class="unit">°</span></div>
+        <input id="r3" class="slider" type="range" step="0.1">
+        <label class="skip"><input id="skip3" type="checkbox"> 跳过</label>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button class="btn primary" id="send">发送目标</button>
+      <button class="btn" id="useCurrent">使用当前角度</button>
+      <button class="btn" id="reset" title="回到初始标定零位 J1 0° J2 0° J3 0° J4 0°">复位</button>
+      <button class="btn danger" id="stop">急停</button>
+      <button class="btn dark" id="arm">使能</button>
+      <button class="btn" id="disarm">解除使能</button>
+    </div>
+
+    <div class="meta-row">
+      <span>位姿状态 <b id="poseStatus">--</b></span>
+      <span>结果 <b id="poseResult">--</b></span>
+    </div>
+    <p class="hint">留空或勾选「跳过」即不参与本次目标；超出范围会被拒绝。</p>
+  </section>
+
+  <aside class="panel span-4">
+    <div class="panel-head">
+      <span class="index">02</span>
+      <div class="panel-title">
+        <h2>反馈与状态</h2>
+        <p>反馈来源筛选</p>
+      </div>
+    </div>
+
+    <label class="select-label">
+      <span>反馈类型</span>
+      <select id="sourceFilter">
+        <option value="all">全部</option>
+        <option value="fused">融合</option>
+        <option value="optical">纯视觉</option>
+        <option value="imu_gravity">IMU 重力</option>
+        <option value="unavailable">不可用</option>
+      </select>
+    </label>
+
+    <div class="kv">
+      <span class="k">固件更新</span><span class="v" id="firmwareAge">--</span>
+    </div>
+
+    <div class="source-chips" id="sourceChips"></div>
+    <div class="sensor-line" id="sensorLine">视觉 -- · IMU --</div>
+  </aside>
+
+  <section class="panel span-12">
+    <div class="panel-head">
+      <span class="index">03</span>
+      <div class="panel-title">
+        <h2>关节</h2>
+        <p>估计、模型与诊断</p>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>关节</th><th>反馈源</th><th>估计</th><th>模型</th><th>目标状态</th><th>诊断</th><th>更新</th></tr>
+        </thead>
+        <tbody id="jointRows"><tr><td colspan="7" class="empty">等待数据</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel span-12">
+    <div class="panel-head">
+      <span class="index">04</span>
+      <div class="panel-title">
+        <h2>故障日志</h2>
+        <p>诊断、目标、位姿与固件事件</p>
+      </div>
+      <button class="btn small" id="clearLog">清空显示</button>
+    </div>
+    <div class="log" id="faultLog"><div class="empty">暂无记录</div></div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const NAMES = ["J1", "J2", "J3", "J4"];
+const RESET_ANGLES = [0.0, 0.0, 0.0, 0.0];  // calibrated mechanical zero (calibration/2026-11-30/*/zero.json)
+const TRAVEL = {
+  J1: [-90, 90],
+  J2: [-10, 30],
+  J3: [0, 90],
+  J4: [-90, 90],
+};
+const SOURCE_LABELS = {
+  fused: "融合",
+  optical: "纯视觉",
+  imu_gravity: "IMU 重力",
+  unavailable: "不可用",
+};
+const DIAG_LABELS = {
+  "no data": "无数据",
+  "no valid estimate": "无有效估计",
+  "vision only": "纯视觉",
+  "awaiting vision": "等待视觉",
+  "imu gravity only": "仅 IMU 重力",
+  "stale": "数据过期",
+};
+const POSE_STATUS_LABELS = {
+  idle: "空闲",
+  moving: "运动中",
+  holding: "保持",
+  stopped: "已停止",
+  fault: "故障",
+  blocked: "受阻",
+  incomplete: "未完成",
+  reached: "已到达",
+};
+const TARGET_STATE_LABELS = {
+  accepted: "已接受",
+  rejected: "已拒绝",
+  reached: "已到达",
+  timeout: "超时",
+  moving: "运动中",
+  holding: "保持",
+  idle: "空闲",
+  stopped: "已停止",
+  fault: "故障",
+};
+let state = null;
+let hiddenLogCount = 0;
+
+const $ = (id) => document.getElementById(id);
+const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => (
+  {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]
+));
+const fmt = (value, digits = 1) => (
+  value === null || value === undefined || Number.isNaN(Number(value))
+    ? "--" : Number(value).toFixed(digits)
+);
+const deg = (value) => (
+  value === null || value === undefined || Number.isNaN(Number(value))
+    ? "--" : fmt(value) + "°"
+);
+const logTime = (entry) => (
+  entry.ts ? new Date(entry.ts * 1000).toLocaleTimeString() : entry.time
+);
+const age = (stamp) => {
+  if (!stamp) return "--";
+  const seconds = Math.max(0, Date.now() / 1000 - stamp);
+  return seconds < 10 ? seconds.toFixed(1) + " 秒" : Math.round(seconds) + " 秒";
+};
+const sourceLabel = (source) => SOURCE_LABELS[source] || source || "不可用";
+const diagLabel = (message) => DIAG_LABELS[message] || message || "--";
+const poseStatusLabel = (value) => POSE_STATUS_LABELS[value] || value || "--";
+const poseResultLabel = (value) => {
+  const text = String(value || "");
+  if (!text) return "--";
+  if (text === "reached") return "已到达";
+  const timeout = text.match(/^incomplete: timeout waiting for (J[1-4])$/);
+  if (timeout) return "未完成：等待 " + timeout[1] + " 超时";
+  const incomplete = text.match(/^incomplete: (.*)$/);
+  if (incomplete) return "未完成：" + incomplete[1];
+  return text;
+};
+const targetLabel = (value) => {
+  if (!value) return "--";
+  try {
+    const obj = JSON.parse(value);
+    const state = TARGET_STATE_LABELS[obj.state] || obj.state || "--";
+    const angle = Number.isFinite(Number(obj.target_deg))
+      ? Number(obj.target_deg).toFixed(1) + "°" : "";
+    return angle ? angle + " · " + state : state;
+  } catch {
+    return value;
+  }
+};
+const logMessage = (entry) => {
+  const level = String(entry.level || "");
+  const message = entry.message || "";
+  if (level.startsWith("diag")) return diagLabel(message);
+  if (level === "target_status") return targetLabel(message);
+  if (level === "status") return poseStatusLabel(message);
+  if (level === "result") return poseResultLabel(message);
+  if (level === "armed") return message === "True" ? "已使能" : "已解除使能";
+  if (level === "fault") return message === "True" ? "故障" : "故障清除";
+  return message;
+};
+const levelClass = (level) => {
+  const text = String(level || "").toLowerCase();
+  if (text.includes("fault") || text.includes("stop") || text.includes("/2") || text.includes("/3")) return "bad";
+  if (text.includes("warn") || text.includes("/1") || text === "status") return "warn";
+  return "ok";
+};
+const levelLabel = (level) => {
+  const text = String(level || "");
+  if (text.startsWith("diag")) return "诊断";
+  if (text.startsWith("imu")) return "IMU";
+  if (text === "target_status") return "目标";
+  if (text === "status") return "位姿";
+  if (text === "result") return "结果";
+  if (text === "armed") return "使能";
+  if (text === "fault") return "故障";
+  if (text === "stop") return "急停";
+  if (text === "target") return "目标";
+  return text || "事件";
+};
+const friendlyError = (value) => {
+  const text = String(value || "");
+  const range = text.match(
+    /^(J[1-4]) ([+-]?\d+(?:\.\d+)?) outside ([+-]?\d+(?:\.\d+)?)\.\.([+-]?\d+(?:\.\d+)?)$/);
+  if (range) {
+    return range[1] + " 目标 " + range[2] + "° 超出范围 " + range[3] + "° 至 " + range[4] + "°";
+  }
+  if (text.startsWith("Failed to fetch")) return "无法连接控制服务，请确认控制台已启动";
+  return text;
+};
+const sourceText = (source) => {
+  const text = String(source || "");
+  if (/^J[1-4]$/.test(text)) return text;
+  if (text === "pose") return "位姿";
+  if (text === "firmware") return "固件";
+  if (text === "ui") return "界面";
+  if (text.startsWith("imu/")) return "IMU " + text.slice(4);
+  return text;
+};
+
+function setPill(id, text, cls) {
+  const el = $(id);
+  el.className = "stamp " + cls;
+  el.innerHTML = '<i class="dot"></i>' + esc(text);
+}
+
+function toast(message, isError = false) {
+  const el = $("toast");
+  el.textContent = message;
+  el.classList.toggle("err", isError);
+  el.classList.add("show");
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+async function post(path, body) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body || {}),
+  });
+  if (!response.ok) throw new Error(await response.text());
+  return response.json();
+}
+
+async function load() {
+  try {
+    const response = await fetch("/api/state", {cache: "no-store"});
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    state = await response.json();
+    render();
+  } catch (error) {
+    $("lastUpdate").textContent = "连接断开：" + error.message;
+  }
+}
+
+function render() {
+  if (!state) return;
+  const pose = state.pose || {};
+  const firmware = state.firmware || {};
+  const filter = $("sourceFilter").value;
+
+  setPill("badgeArmed", firmware.armed ? "已使能" : "未使能", firmware.armed ? "ok" : "muted");
+  setPill("badgeFault", firmware.fault ? "故障" : "无故障", firmware.fault ? "bad" : "ok");
+  setPill("badgePose", pose.status ? "位姿 " + poseStatusLabel(pose.status) : "位姿 --", pose.status ? "warn" : "muted");
+  $("lastUpdate").textContent = "更新于 " + new Date().toLocaleTimeString();
+  $("poseStatus").textContent = poseStatusLabel(pose.status);
+  $("poseResult").textContent = poseResultLabel(pose.result);
+  $("firmwareAge").textContent = age(firmware.updated);
+
+  NAMES.forEach((name, index) => {
+    const travel = (state.travel || {})[name] || TRAVEL[name];
+    $("travel" + index).textContent = `[${travel[0]}, ${travel[1]}]`;
+    $("t" + index).min = travel[0];
+    $("t" + index).max = travel[1];
+    $("r" + index).min = travel[0];
+    $("r" + index).max = travel[1];
+    if (!$("r" + index).dataset.init) {
+      $("r" + index).value = $("t" + index).value || String(travel[0]);
+      $("r" + index).dataset.init = "1";
+    }
+  });
+
+  const chips = NAMES.map((name) => {
+    const joint = (state.joints || {})[name] || {};
+    const source = joint.source || "unavailable";
+    return `<span class="source-chip ${esc(source)}">${name} ${esc(sourceLabel(source))}</span>`;
+  }).join("");
+  $("sourceChips").innerHTML = chips;
+
+  const tags = state.tags || [];
+  const tagIds = tags.map((tag) => Number(tag.id))
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b);
+  const imu = (state.imu || []).filter(
+    (row) => row.state !== null && row.state !== undefined);
+  const imuOk = imu.filter((row) => row.state === 0).length;
+  $("sensorLine").textContent =
+    "视觉 " + (tagIds.length ? "标签 " + tagIds.join(" ") : "无标签") +
+    " · IMU " + (imu.length ? imuOk + "/" + imu.length + " 正常" : "无数据");
+
+  const rows = NAMES.map((name, index) => {
+    const joint = (state.joints || {})[name] || {};
+    if (filter !== "all" && joint.source !== filter) return "";
+    const model = (firmware.model_deg || [])[index];
+    const source = joint.source || "unavailable";
+    const level = Number(joint.diagnostic_level || 0);
+    const diagClass = joint.diagnostic_message === "no data"
+      ? "diag-muted"
+      : (level === 0 ? "diag-ok" : (level >= 2 ? "diag-bad" : "diag-warn"));
+    return `<tr>
+      <td><strong>${name}</strong></td>
+      <td><span class="src src-${esc(source)}">${esc(sourceLabel(source))}</span></td>
+      <td class="num">${deg(joint.estimate_deg)}</td>
+      <td class="num">${deg(model)}</td>
+      <td class="mono">${esc(targetLabel(joint.target_status))}</td>
+      <td class="mono ${diagClass}">${esc(diagLabel(joint.diagnostic_message))}</td>
+      <td class="num">${age(joint.updated)}</td>
+    </tr>`;
+  }).join("");
+  $("jointRows").innerHTML = rows || '<tr><td colspan="7" class="empty">没有符合筛选的反馈源</td></tr>';
+
+  const allEntries = state.fault_log || [];
+  const entries = allEntries.slice(hiddenLogCount).slice(-50).reverse();
+  $("faultLog").innerHTML = entries.length ? entries.map((entry) => `<div class="log-item ${levelClass(entry.level)}">
+    <span class="log-time">${esc(logTime(entry))}</span>
+    <span class="log-source">${esc(sourceText(entry.source))} · ${esc(levelLabel(entry.level))}</span>
+    <span class="log-message">${esc(logMessage(entry))}</span>
+  </div>`).join("") : '<div class="empty">暂无记录</div>';
+}
+
+function fillAngles(values) {
+  NAMES.forEach((_, index) => {
+    const value = values[index];
+    const input = $("t" + index);
+    input.value = (value === null || value === undefined) ? "" : Number(value).toFixed(1);
+    $("r" + index).value = input.value || $("r" + index).min;
+    $("skip" + index).checked = false;
+    input.disabled = false;
+    $("r" + index).disabled = false;
+    $("joint" + index).classList.remove("skipped");
+  });
+}
+
+function useCurrent() {
+  fillAngles((state?.pose?.positions_deg) || []);
+}
+
+function resetPose() {
+  fillAngles(RESET_ANGLES);
+  sendTarget();
+}
+
+async function sendTarget() {
+  let angles;
+  try {
+    angles = NAMES.map((name, index) => {
+      if ($("skip" + index).checked) return null;
+      const raw = $("t" + index).value.trim();
+      if (raw === "") return null;
+      const value = Number(raw);
+      if (!Number.isFinite(value)) throw new Error(name + " 角度无效");
+      return value;
+    });
+  } catch (error) {
+    toast(friendlyError(error.message || error), true);
+    return;
+  }
+  try {
+    await post("/api/target", {angles});
+    toast("目标已发送");
+  } catch (error) {
+    toast(friendlyError(error.message || error), true);
+  }
+}
+
+async function stopAll() {
+  try {
+    await post("/api/stop");
+    toast("急停已发送");
+  } catch (error) {
+    toast(friendlyError(error.message || error), true);
+  }
+}
+
+async function setArm(armed) {
+  try {
+    await post("/api/arm", {armed});
+    toast(armed ? "使能已发送" : "解除使能已发送");
+  } catch (error) {
+    toast(friendlyError(error.message || error), true);
+  }
+}
+
+NAMES.forEach((_, index) => {
+  const number = $("t" + index);
+  const range = $("r" + index);
+  const skip = $("skip" + index);
+  range.addEventListener("input", () => {
+    number.value = range.value;
+  });
+  number.addEventListener("input", () => {
+    if (number.value !== "") range.value = number.value;
+  });
+  skip.addEventListener("change", () => {
+    const off = skip.checked;
+    number.disabled = off;
+    range.disabled = off;
+    $("joint" + index).classList.toggle("skipped", off);
+  });
+});
+
+$("sourceFilter").addEventListener("change", render);
+$("send").addEventListener("click", sendTarget);
+$("useCurrent").addEventListener("click", useCurrent);
+$("reset").addEventListener("click", resetPose);
+$("stop").addEventListener("click", stopAll);
+$("arm").addEventListener("click", () => setArm(true));
+$("disarm").addEventListener("click", () => setArm(false));
+$("clearLog").addEventListener("click", () => {
+  hiddenLogCount = (state?.fault_log || []).length;
+  $("faultLog").innerHTML = '<div class="empty">显示已清空，新记录会继续出现</div>';
+});
+
+setInterval(load, 500);
+load();
+</script>
+</body>
+</html>
